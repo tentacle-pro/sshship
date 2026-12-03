@@ -107,6 +107,14 @@ fn translate_event(ev: Event) -> Option<RunEvent> {
             if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
                 return Some(RunEvent::Exit);
             }
+            // Single Esc from any non-Hosts pane (even inside focused inputs) returns directly to Hosts.
+            if code == KeyCode::Esc
+                && matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                && !bridge().in_hosts_pane.load(Ordering::SeqCst)
+            {
+                bridge().esc_to_hosts_requested.store(true, Ordering::SeqCst);
+                return Some(RunEvent::Redraw);
+            }
             // Intercept Ctrl+Y / Ctrl+N globally when a proposal is pending so focused inputs
             // (which bind Ctrl+Y/Ctrl+N to Emacs yank/next) never swallow approval shortcuts.
             if matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)

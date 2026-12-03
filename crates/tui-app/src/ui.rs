@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nsh_base::theme;
 use nsh_core::element::input;
@@ -71,6 +71,8 @@ pub struct AppBridge {
     pub app_config_display: Mutex<String>,
     pub exit_requested: AtomicBool,
     pub has_pending_proposal: AtomicBool,
+    pub esc_to_hosts_requested: AtomicBool,
+    pub in_hosts_pane: AtomicBool,
     pub pending_ssh_alias: Mutex<Option<String>>,
     pub cmd_tx: Mutex<Option<Sender<WorkerCmd>>>,
     pub evt_rx: Mutex<Option<Receiver<WorkerEvent>>>,
@@ -85,6 +87,8 @@ pub fn bridge() -> &'static AppBridge {
         app_config_display: Mutex::new("~/.config/sshship/config.toml".to_string()),
         exit_requested: AtomicBool::new(false),
         has_pending_proposal: AtomicBool::new(false),
+        esc_to_hosts_requested: AtomicBool::new(false),
+        in_hosts_pane: AtomicBool::new(false),
         pending_ssh_alias: Mutex::new(None),
         cmd_tx: Mutex::new(None),
         evt_rx: Mutex::new(None),
@@ -120,6 +124,8 @@ pub fn init_bridge(
     *b.evt_rx.lock().unwrap() = Some(rx);
     b.exit_requested.store(false, Ordering::SeqCst);
     b.has_pending_proposal.store(false, Ordering::SeqCst);
+    b.esc_to_hosts_requested.store(false, Ordering::SeqCst);
+    b.in_hosts_pane.store(false, Ordering::SeqCst);
     *b.pending_ssh_alias.lock().unwrap() = None;
 
     let active_provider = providers
@@ -245,7 +251,6 @@ pub fn SshshipApp() -> impl IntoElement {
     let proposal = signal(snap.proposal);
 
     let active_pane = signal(ActivePane::Chat);
-    let ctrl_w_armed_at = signal(Option::<Instant>::None);
 
     let chat_draft = signal(String::new());
 
@@ -297,17 +302,20 @@ pub fn SshshipApp() -> impl IntoElement {
     let focus_hosts = move || {
         chat_ref.blur();
         search_ref.blur();
+        bridge().in_hosts_pane.store(true, Ordering::SeqCst);
         active_pane.set(ActivePane::Hosts);
     };
 
     let focus_search = move || {
         chat_ref.blur();
+        bridge().in_hosts_pane.store(false, Ordering::SeqCst);
         active_pane.set(ActivePane::Search);
         search_ref.focus();
     };
 
     let focus_chat = move || {
         search_ref.blur();
+        bridge().in_hosts_pane.store(false, Ordering::SeqCst);
         active_pane.set(ActivePane::Chat);
         chat_ref.focus();
     };
@@ -318,6 +326,7 @@ pub fn SshshipApp() -> impl IntoElement {
         } else {
             chat_ref.blur();
             search_ref.blur();
+            bridge().in_hosts_pane.store(false, Ordering::SeqCst);
             active_pane.set(ActivePane::Settings);
         }
     };
@@ -328,6 +337,7 @@ pub fn SshshipApp() -> impl IntoElement {
         } else {
             chat_ref.blur();
             search_ref.blur();
+            bridge().in_hosts_pane.store(false, Ordering::SeqCst);
             active_pane.set(ActivePane::Bootstrap);
         }
     };
@@ -335,6 +345,9 @@ pub fn SshshipApp() -> impl IntoElement {
     // Poll background worker events smoothly without blocking UI
     spawn(async move {
         loop {
+            if bridge().esc_to_hosts_requested.swap(false, Ordering::SeqCst) {
+                focus_hosts();
+            }
             for ev in drain_events() {
                 match ev {
                     WorkerEvent::ProvidersUpdated {
@@ -612,41 +625,7 @@ pub fn SshshipApp() -> impl IntoElement {
         ActivePane::Settings | ActivePane::Bootstrap => {}
     });
 
-    // Vim Ctrl+W prefix for window navigation (Ctrl+W h / l / w)
-    on_key("ctrl+w", move |_| {
-        ctrl_w_armed_at.set(Some(Instant::now()));
-    });
-
-    let is_ctrl_w_armed = move || {
-        ctrl_w_armed_at
-            .get()
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-    };
-
-    on_key("h", move |_| {
-        if is_ctrl_w_armed() {
-            ctrl_w_armed_at.set(None);
-            focus_hosts();
-        }
-    });
-    on_key("l", move |_| {
-        if is_ctrl_w_armed() {
-            ctrl_w_armed_at.set(None);
-            focus_chat();
-        }
-    });
-    on_key("w", move |_| {
-        if is_ctrl_w_armed() {
-            ctrl_w_armed_at.set(None);
-            if active_pane.get() == ActivePane::Hosts {
-                focus_chat();
-            } else {
-                focus_hosts();
-            }
-        }
-    });
-
-    // Hosts-pane Vim navigation: j / k / ArrowDown / ArrowUp / / / Enter
+    // Hosts-pane Vim navigation: j / k / ArrowDown / ArrowUp / / / n / Enter
     on_key("j", move |_| {
         if active_pane.get() == ActivePane::Hosts {
             move_host_selection(1);
@@ -1671,7 +1650,7 @@ pub fn SshshipApp() -> impl IntoElement {
                         }
                         ActivePane::Search => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         ActivePane::Chat => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Ctrl+W h 切主机 · Ctrl+B 接入新主机 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+B 接入新主机 · Ctrl+P API配置"
                         }
                         ActivePane::Settings => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"
