@@ -14,7 +14,7 @@ A **local-first**, pure Rust TUI for searching, connecting, and AI-assisted main
   - Every AI change goes through **Unified Diff preview → `ssh -G -F` real OpenSSH validation → explicit confirmation (`Ctrl+Y`) → timestamped `0600` backup + atomic write**.
 - **macOS Keychain & New Host Bootstrap**:
   - 3-tier auth priority: **Private Key → macOS Keychain (`security-framework`, `SSH_ASKPASS`) → Interactive Prompt**.
-  - Per-host dedicated `ed25519` key generation stored cleanly under `~/.config/sshship/keys/id_ed25519_<alias>` (keeping `~/.ssh/` clutter-free), `ssh-copy-id`, and masked password wizard (`n` / `Ctrl+B`, or AI-prefilled — passwords never enter the AI chat context).
+  - Per-host dedicated `ed25519` key generation stored cleanly under `~/.config/sshship/keys/id_ed25519_<alias>` (keeping `~/.ssh/` clutter-free), `ssh-copy-id`, and masked password wizard (`n` / `Ctrl+N` for new host, `e` in `HOSTS` to edit, or AI-prefilled — passwords never enter the AI chat context).
   - Automatic startup permission audit on `~/.ssh/`, `~/.ssh/config`, `~/.config/sshship/**`, and referenced private keys.
 - **Ghostty Terminfo Sync**: One-click `[Sync Terminfo]` (`infocmp -x $TERM | ssh ... -- tic -x -`) to eliminate `xterm-ghostty: unknown terminal type` warnings on Ubuntu/Linux hosts.
 - **Bilingual TUI (`EN` / `中`)**: Automatically detects `LANG=zh_CN*` for Chinese or defaults to English; toggle anytime via `[EN/中]` in the footer or `Ctrl+L`.
@@ -81,9 +81,10 @@ base_url = "http://127.0.0.1:8000/v1"
 | `/` | Focus host search filter (in `HOSTS`) |
 | `Enter` | Connect to selected host (in `HOSTS`) / Send message (in `CHAT`) |
 | `Shift+Enter` | Insert newline in `CHAT` input |
-| `Ctrl+G` | Inspect effective OpenSSH config (`ssh -G`) for selected host |
+| `Ctrl+G` | Run full OpenSSH syntax & audit check (`ssh -G` + missing keys + `ProxyJump` cycles/missing hops) |
 | `Ctrl+Y` / `Ctrl+N` | Confirm or reject pending AI change proposal |
-| `n` (in `HOSTS`) / `Ctrl+B` | Open New Host Bootstrap wizard (Keychain + `ed25519` + `ssh-copy-id`) |
+| `Ctrl+N` / `n` (in `HOSTS`) | Open New Host Bootstrap wizard (Keychain + `ed25519` + `ssh-copy-id`, when no proposal is pending) |
+| `e` (in `HOSTS`) | Edit selected host & Keychain / key settings (prefilled) |
 | `Ctrl+P` | Open local OpenAI-compatible API provider settings |
 | `Ctrl+L` | Toggle English / Chinese UI |
 | `Ctrl+R` | Reload `~/.ssh/config` from disk |
