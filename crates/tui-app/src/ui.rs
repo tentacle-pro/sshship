@@ -705,7 +705,7 @@ pub fn SshshipApp() -> impl IntoElement {
                     view()
                         .flex_row()
                         .gap_2()
-                        .child(text("⚓ sshship"))
+                        .child(text(concat!("⚓ sshship v", env!("CARGO_PKG_VERSION"))))
                         .child(
                             text(config_label)
                                 .text_color(move || theme().muted_foreground),

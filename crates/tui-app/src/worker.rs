@@ -175,7 +175,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 let default_provider = next_providers[safe_idx].name.clone();
                 let new_cfg = AppConfig {
                     default_provider,
-                    ssh_config_path: Some(opts.config_path.display().to_string()),
+                    ssh_config_path: opts.saved_ssh_config_path.clone(),
                     exit_on_disconnect: opts.exit_on_disconnect,
                     providers: next_providers.clone(),
                 };

@@ -9,6 +9,8 @@ use crate::config::{AppConfig, ProviderProfile, load_or_init_config};
 pub struct CliOptions {
     pub app_config_path: PathBuf,
     pub config_warning: Option<String>,
+    /// Preserved `ssh_config_path` from `config.toml` (never overwritten by temporary `--config` flag).
+    pub saved_ssh_config_path: Option<String>,
     pub config_path: PathBuf,
     pub backup_dir: PathBuf,
     pub providers: Vec<ProviderProfile>,
@@ -75,8 +77,9 @@ pub fn parse_cli() -> Result<CliAction, String> {
     let (app_config_path, app_cfg, config_warning) = load_or_init_config();
     let home = home_dir();
 
+    let saved_ssh_config_path = app_cfg.ssh_config_path.clone();
     let config_path = cli_config_path
-        .or_else(|| app_cfg.ssh_config_path.as_deref().map(expand_tilde))
+        .or_else(|| saved_ssh_config_path.as_deref().map(expand_tilde))
         .unwrap_or_else(|| home.join(".ssh").join("config"));
 
     let backup_dir = home
@@ -84,6 +87,8 @@ pub fn parse_cli() -> Result<CliAction, String> {
         .join("state")
         .join("sshship")
         .join("backups");
+
+    let exit_on_disconnect = cli_exit_on_disconnect || app_cfg.exit_on_disconnect;
 
     let (providers, active_provider_idx) = resolve_providers(
         app_cfg,
@@ -93,24 +98,16 @@ pub fn parse_cli() -> Result<CliAction, String> {
         cli_api_key,
     )?;
 
-    let exit_on_disconnect = cli_exit_on_disconnect || providers_exit_flag(&app_config_path);
-
     Ok(CliAction::Run(CliOptions {
         app_config_path,
         config_warning,
+        saved_ssh_config_path,
         config_path,
         backup_dir,
         providers,
         active_provider_idx,
         exit_on_disconnect,
     }))
-}
-
-fn providers_exit_flag(app_config_path: &PathBuf) -> bool {
-    std::fs::read_to_string(app_config_path)
-        .ok()
-        .and_then(|raw| toml::from_str::<AppConfig>(&raw).ok())
-        .is_some_and(|c| c.exit_on_disconnect)
 }
 
 fn resolve_providers(
