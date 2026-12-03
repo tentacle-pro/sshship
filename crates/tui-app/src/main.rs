@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod i18n;
 mod ui;
 mod worker;
 

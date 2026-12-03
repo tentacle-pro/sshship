@@ -23,6 +23,7 @@ use ssh_agent_core::ChangeProposal;
 use ssh_config_core::{ConfigDocument, HostSummary};
 
 use crate::config::ProviderProfile;
+use crate::i18n::{Lang, tr};
 use crate::worker::{BootstrapRequest, WorkerCmd, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct ChatEntry {
 
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
+    pub lang: Lang,
     pub hosts: Vec<HostSummary>,
     pub raw_config: String,
     pub filter_query: String,
@@ -96,6 +98,7 @@ pub fn bridge() -> &'static AppBridge {
         cmd_tx: Mutex::new(None),
         evt_rx: Mutex::new(None),
         snapshot: Mutex::new(UiSnapshot {
+            lang: Lang::En,
             hosts: Vec::new(),
             raw_config: String::new(),
             filter_query: String::new(),
@@ -137,18 +140,9 @@ pub fn init_bridge(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "lm-studio".to_string());
 
-    *b.snapshot.lock().unwrap() = UiSnapshot {
-        hosts: Vec::new(),
-        raw_config: String::new(),
-        filter_query: String::new(),
-        selected_alias: None,
-        providers,
-        provider_idx,
-        active_provider,
-        connected: false,
-        models: Vec::new(),
-        active_model: "连接中...".to_string(),
-        entries: vec![
+    let lang = Lang::from_env();
+    let welcome = match lang {
+        Lang::Zh => vec![
             ChatEntry {
                 id: 1,
                 kind: ChatEntryKind::System,
@@ -160,6 +154,33 @@ pub fn init_bridge(
                 text: "提示：Tab 切换左右区域 · Esc 随时回到 HOSTS · 左侧 / 搜索、j/k 选主机、Enter 直连 · Ctrl+P 配置模型 API".to_string(),
             },
         ],
+        Lang::En => vec![
+            ChatEntry {
+                id: 1,
+                kind: ChatEntryKind::System,
+                text: format!("Welcome to sshship · Config: {app_config_display}"),
+            },
+            ChatEntry {
+                id: 2,
+                kind: ChatEntryKind::System,
+                text: "Tips: Tab switches panes · Esc jumps to HOSTS · / search, j/k select, Enter connect · Ctrl+P API settings".to_string(),
+            },
+        ],
+    };
+
+    *b.snapshot.lock().unwrap() = UiSnapshot {
+        lang,
+        hosts: Vec::new(),
+        raw_config: String::new(),
+        filter_query: String::new(),
+        selected_alias: None,
+        providers,
+        provider_idx,
+        active_provider,
+        connected: false,
+        models: Vec::new(),
+        active_model: tr(lang, "Connecting...", "连接中...").to_string(),
+        entries: welcome,
         next_entry_id: 3,
         proposal: None,
     };
@@ -256,6 +277,7 @@ fn format_host_subtitle(h: &HostSummary) -> String {
 pub fn SshshipApp() -> impl IntoElement {
     let snap = bridge().snapshot.lock().unwrap().clone();
 
+    let lang = signal(snap.lang);
     let hosts = signal(snap.hosts);
     let raw_config = signal(snap.raw_config);
     let filter_query = signal(snap.filter_query);
@@ -309,6 +331,7 @@ pub fn SshshipApp() -> impl IntoElement {
 
     let save_snapshot = move || {
         let mut s = bridge().snapshot.lock().unwrap();
+        s.lang = lang.get();
         s.hosts = hosts.get();
         s.raw_config = raw_config.get();
         s.filter_query = filter_query.get();
@@ -646,6 +669,7 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
     on_key("ctrl+p", move |_| toggle_settings());
     on_key("ctrl+b", move |_| toggle_bootstrap());
+    on_key("ctrl+l", move |_| lang.update(|l| *l = l.toggle()));
 
     // Tab switches between Hosts list and Chat input
     on_key("tab", move |_| match active_pane.get() {
@@ -729,7 +753,11 @@ pub fn SshshipApp() -> impl IntoElement {
                         .child(
                             text(move || {
                                 let dot = if connected.get() { "●" } else { "○" };
-                                let state = if busy.get() { " · 思考中" } else { "" };
+                                let state = if busy.get() {
+                                    tr(lang.get(), " · thinking", " · 思考中")
+                                } else {
+                                    ""
+                                };
                                 format!(
                                     "{dot} [{}] {}{state}",
                                     active_provider.get(),
@@ -750,7 +778,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                 .bg(move || theme().secondary)
                                 .text_color(move || theme().secondary_foreground)
                                 .on_press(cycle_model)
-                                .child(text("[模型]")),
+                                .child(text(move || tr(lang.get(), "[Model]", "[模型]"))),
                         )
                         .child(
                             view()
@@ -770,7 +798,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                     }
                                 })
                                 .on_press(toggle_settings)
-                                .child(text("[⚙ API配置]")),
+                                .child(text(move || tr(lang.get(), "[⚙ API]", "[⚙ API配置]"))),
                         ),
                 ),
         )
@@ -1608,9 +1636,14 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     .submit_behavior(SubmitBehavior::Submit)
                                                     .auto_focus(true)
                                                     .value(move || chat_draft.get())
-                                                    .placeholder(
-                                                        "输入自然语言维护配置（Enter 发送 · Shift+Enter 换行）",
-                                                    )
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "Ask AI to edit config (Enter send · Shift+Enter newline)",
+                                                            "输入自然语言维护配置（Enter 发送 · Shift+Enter 换行）",
+                                                        )
+                                                        .to_string()
+                                                    })
                                                     .on_change(move |s: &str| {
                                                         active_pane.set(ActivePane::Chat);
                                                         chat_draft.set(s.to_owned());
@@ -1692,7 +1725,12 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .bg(move || theme().secondary)
                                         .text_color(move || theme().secondary_foreground)
                                         .on_press(sync_terminfo_selected)
-                                        .child(text("[同步 Terminfo]").whitespace_nowrap()),
+                                        .child(
+                                            text(move || {
+                                                tr(lang.get(), "[Sync Terminfo]", "[同步 Terminfo]")
+                                            })
+                                            .whitespace_nowrap(),
+                                        ),
                                 )
                                 .child(
                                     view()
@@ -1700,7 +1738,12 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .bg(move || theme().secondary)
                                         .text_color(move || theme().secondary_foreground)
                                         .on_press(move || send_cmd(WorkerCmd::RollbackLatest))
-                                        .child(text("[回滚配置]").whitespace_nowrap()),
+                                        .child(
+                                            text(move || {
+                                                tr(lang.get(), "[Rollback Config]", "[回滚配置]")
+                                            })
+                                            .whitespace_nowrap(),
+                                        ),
                                 ),
                         ),
                 ),
@@ -1714,25 +1757,52 @@ pub fn SshshipApp() -> impl IntoElement {
                 .border_t_1()
                 .border_color(move || theme().border)
                 .child(
-                    text(move || match active_pane.get() {
-                        ActivePane::Hosts => {
+                    text(move || match (lang.get(), active_pane.get()) {
+                        (Lang::Zh, ActivePane::Hosts) => {
                             "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Ctrl+G 生效配置 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
                         }
-                        ActivePane::Search => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
-                        ActivePane::Chat => {
+                        (Lang::En, ActivePane::Hosts) => {
+                            "HOSTS · j/k select · / search · Enter ssh · Ctrl+G ssh -G · n bootstrap · Tab chat · Ctrl+P API"
+                        }
+                        (Lang::Zh, ActivePane::Search) => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
+                        (Lang::En, ActivePane::Search) => "SEARCH · filter · Enter/Esc back to HOSTS",
+                        (Lang::Zh, ActivePane::Chat) => {
                             "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+G 生效配置 · Ctrl+B 接入主机 · Ctrl+P API配置"
                         }
-                        ActivePane::Settings => {
+                        (Lang::En, ActivePane::Chat) => {
+                            "CHAT · Enter send · Shift+Enter newline · Tab/Esc HOSTS · Ctrl+G ssh -G · Ctrl+B bootstrap · Ctrl+P API"
+                        }
+                        (Lang::Zh, ActivePane::Settings) => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"
                         }
-                        ActivePane::Bootstrap => {
+                        (Lang::En, ActivePane::Settings) => {
+                            "SETTINGS · Save & Connect writes config.toml · Esc back"
+                        }
+                        (Lang::Zh, ActivePane::Bootstrap) => {
                             "BOOTSTRAP · 掩码输入密码安全存入 Keychain + 独立密钥 ssh-copy-id · Esc 返回"
+                        }
+                        (Lang::En, ActivePane::Bootstrap) => {
+                            "BOOTSTRAP · masked password -> Keychain + ed25519 ssh-copy-id · Esc back"
                         }
                     })
                     .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text("Ctrl+Q 退出").text_color(move || theme().muted_foreground),
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            view()
+                                .px_1()
+                                .bg(move || theme().secondary)
+                                .text_color(move || theme().secondary_foreground)
+                                .on_press(move || lang.update(|l| *l = l.toggle()))
+                                .child(text(move || lang.get().toggle_label())),
+                        )
+                        .child(
+                            text(move || tr(lang.get(), "Ctrl+Q Quit", "Ctrl+Q 退出"))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 ),
         )
 }

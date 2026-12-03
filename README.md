@@ -1,39 +1,99 @@
 # sshship
 
-A local-first, pure Rust TUI for searching, connecting, and AI-assisted maintenance of `~/.ssh/config`.
+English | [简体中文](README.zh-CN.md)
 
-> **Status**: Active development (Phase 1 complete — lossless config core & distilled `ssh_config(5)` Agent Skills are ready; Phase 2 local AI agent & Phase 3 NSH TUI coming next).
+A **local-first**, pure Rust TUI for searching, connecting, and AI-assisted maintenance of `~/.ssh/config` — built on [`nsh-platform-tui`](https://nsh.dev) and tested first on **Ghostty**.
 
-## Why `sshship`?
+## Highlights
 
-- **Drop-in `sshs`-style launcher + editor**: Fuzzy-search `~/.ssh/config` and connect via system `ssh`, while also safely editing your config in the same TUI.
-- **100% Local-First Privacy**: Talks only to your local OpenAI-compatible LLM runtime (LM Studio, `llama-server`, Ollama, `mlx_lm.server`). Your private network topology, bastion IPs, usernames, and key paths never leave your machine.
-- **Distilled `ssh_config(5)` Agent Skills**: OpenSSH `man ssh_config` distilled into 8 modular, on-demand Markdown skills (`skills/`) so small local models stay accurate without bloating context.
+- **Drop-in `sshs`-style Launcher + Inspector**: Fuzzy-search `~/.ssh/config`, press `Enter` to connect via system `ssh` (and return to `sshship` with full conversation state preserved on disconnect, or pass `-e` to exit on disconnect), and preview the raw host block in the right-hand **CONFIG Inspector**.
+- **100% Local-First Privacy**: Talks only to local OpenAI-compatible runtimes (LM Studio, `llama-server`, MLX, omlx, Ollama). Refuses non-loopback endpoints by default so private network topologies, bastion IPs, usernames, and key paths never leave your machine.
+- **9 Distilled `ssh_config(5)` Agent Skills**: OpenSSH `man ssh_config` (OpenSSH 10.5p1 baseline) distilled into 9 on-demand Markdown skills (`skills/`) embedded at compile time — keeping small local models accurate with minimal token overhead.
 - **Lossless Editing & Safety Pipeline**:
-  - Byte-for-byte lossless CST parser/writer preserving comments, blank lines, indentation, `Match` blocks, and multi-value directives (`IdentityFile`, `LocalForward`, etc.).
-  - Every AI change goes through **Unified Diff preview → `ssh -G -F` real OpenSSH validation → explicit confirmation → timestamped backup + atomic `0600` write**.
-- **Modern Terminal Native**: Built in pure Rust on [`nsh-platform-tui`](https://nsh.dev), tested first on **Ghostty**.
+  - Byte-for-byte lossless CST parser/writer preserving comments, blank lines, indentation, `Match` blocks, `Include`, and multi-value directives (`IdentityFile`, `LocalForward`, etc.).
+  - Every AI change goes through **Unified Diff preview → `ssh -G -F` real OpenSSH validation → explicit confirmation (`Ctrl+Y`) → timestamped `0600` backup + atomic write**.
+- **macOS Keychain & New Host Bootstrap**:
+  - 3-tier auth priority: **Private Key → macOS Keychain (`security-framework`, `SSH_ASKPASS`) → Interactive Prompt**.
+  - Per-host dedicated `ed25519` key generation (`~/.ssh/id_ed25519_<alias>`), `ssh-copy-id`, and masked password wizard (`n` / `Ctrl+B`, or AI-prefilled — passwords never enter the AI chat context).
+- **Ghostty Terminfo Sync**: One-click `[Sync Terminfo]` (`infocmp -x $TERM | ssh ... -- tic -x -`) to eliminate `xterm-ghostty: unknown terminal type` warnings on Ubuntu/Linux hosts.
+- **Bilingual TUI (`EN` / `中`)**: Automatically detects `LANG=zh_CN*` for Chinese or defaults to English; toggle anytime via `[EN/中]` in the footer or `Ctrl+L`.
 
-## Installation (Homebrew)
+## Installation
 
-Once the CLI binary lands in `v0.1.0`, you can install via Homebrew directly from this repository tap:
+### Homebrew (macOS)
 
 ```bash
-# Option 1: Tap & install
 brew tap tentacle-pro/sshship https://github.com/tentacle-pro/sshship
 brew install sshship
+```
 
-# Or install the latest development build from main:
+Or build latest `main`:
+
+```bash
 brew install --HEAD tentacle-pro/sshship/sshship
 ```
 
+### From Source (Cargo)
+
+```bash
+cargo install --git https://github.com/tentacle-pro/sshship --bin sshship
+```
+
+## Quick Start
+
+```bash
+sshship                     # Manage ~/.ssh/config (returns to TUI after ssh exits)
+sshship -e                  # Exit sshship after ssh disconnects (sshs-style)
+sshship --config /tmp/demo  # Test safely against an isolated config file
+```
+
+### Multi-Provider Configuration (`~/.config/sshship/config.toml`)
+
+Created automatically with `0600` permissions on first run, or editable directly inside the TUI via **`Ctrl+P`**:
+
+```toml
+default_provider = "lm-studio"
+exit_on_disconnect = false
+
+[[providers]]
+name = "lm-studio"
+base_url = "http://127.0.0.1:1234/v1"
+api_key_env = "LM_API_TOKEN"
+
+[[providers]]
+name = "llama-cpp"
+base_url = "http://127.0.0.1:8080/v1"
+
+[[providers]]
+name = "omlx"
+base_url = "http://127.0.0.1:8000/v1"
+```
+
+## Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Tab` | Switch focus between `HOSTS` list and `CHAT` input |
+| `Esc` | Jump immediately back to `HOSTS` from any pane |
+| `j` / `k` / `↑` / `↓` | Select host (in `HOSTS`) |
+| `/` | Focus host search filter (in `HOSTS`) |
+| `Enter` | Connect to selected host (in `HOSTS`) / Send message (in `CHAT`) |
+| `Shift+Enter` | Insert newline in `CHAT` input |
+| `Ctrl+G` | Inspect effective OpenSSH config (`ssh -G`) for selected host |
+| `Ctrl+Y` / `Ctrl+N` | Confirm or reject pending AI change proposal |
+| `n` (in `HOSTS`) / `Ctrl+B` | Open New Host Bootstrap wizard (Keychain + `ed25519` + `ssh-copy-id`) |
+| `Ctrl+P` | Open local OpenAI-compatible API provider settings |
+| `Ctrl+L` | Toggle English / Chinese UI |
+| `Ctrl+R` | Reload `~/.ssh/config` from disk |
+| `Ctrl+Q` | Quit `sshship` |
+
 ## Architecture
 
-- `crates/ssh-config-core`: Lossless CST parser/writer, block-level edits, unified diff, `ssh -G -F` validator, and safe atomic I/O.
-- `crates/ssh-agent-core` *(Phase 2)*: Local OpenAI-compatible streaming client, parallel tool-calling loop, and embedded Agent Skills loader.
-- `crates/tui-app` *(Phase 3)*: Pure Rust TUI built on `nsh-platform-tui` + `ratatui` + `crossterm`.
-- `skills/`: 8 modular Agent Skills distilled from `ssh_config(5)`.
-- `docs/`: [PRD](docs/PRD.md), [Architecture](docs/ARCHITECTURE.md), and [Phase 0 Tech Spike](docs/TECH_SPIKE.md).
+- `crates/ssh-config-core`: Lossless CST parser/writer, block-level edits, unified diff, `ssh -G -F` validator, safe atomic I/O, macOS Keychain (`security-framework`), `ed25519` bootstrap, and terminfo sync.
+- `crates/ssh-agent-core`: Local-only OpenAI-compatible client, parallel tool-calling loop, and 9 compile-time embedded Agent Skills.
+- `crates/tui-app`: Pure Rust 3-pane adaptive TUI (`nsh-platform-tui` + `ratatui` + `crossterm`), ~15 MB stripped release binary.
+- `skills/`: 9 modular Agent Skills distilled from `ssh_config(5)`.
+- `docs/`: [PRD](docs/PRD.md), [Architecture](docs/ARCHITECTURE.md), [Tech Spike](docs/TECH_SPIKE.md), and [SSH Config Guide](docs/SSH_CONFIG_GUIDE.md).
 
 ## License
 
