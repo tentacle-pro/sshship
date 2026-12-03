@@ -11,7 +11,7 @@ pub use client::{
     ToolFunctionCall, is_embedding_model_id, validate_endpoint,
 };
 pub use skills::{SKILLS, SkillEntry, build_system_prompt, get_skill, skill_names};
-pub use tools::{ChangeProposal, ToolExecution, execute_tool, tool_definitions};
+pub use tools::{BootstrapPrefill, ChangeProposal, ToolExecution, execute_tool, tool_definitions};
 
 #[cfg(test)]
 mod tests {
@@ -93,5 +93,26 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("madeupoption")
         );
+    }
+
+    #[test]
+    fn request_host_bootstrap_returns_prefill_without_password() {
+        let args = serde_json::json!({
+            "alias": "prod-web",
+            "hostname": "10.0.1.30",
+            "port": "2222",
+            "user": "deploy",
+            "proxy_jump": "bastion-hk"
+        })
+        .to_string();
+
+        let res = execute_tool("request_host_bootstrap", &args, "");
+        assert!(res.ok);
+        let prefill = res.bootstrap_prefill.expect("prefill should be present");
+        assert_eq!(prefill.alias, "prod-web");
+        assert_eq!(prefill.hostname, "10.0.1.30");
+        assert_eq!(prefill.port, "2222");
+        assert_eq!(prefill.user, "deploy");
+        assert_eq!(prefill.proxy_jump.as_deref(), Some("bastion-hk"));
     }
 }

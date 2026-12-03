@@ -21,7 +21,7 @@ use ssh_agent_core::ChangeProposal;
 use ssh_config_core::HostSummary;
 
 use crate::config::ProviderProfile;
-use crate::worker::{WorkerCmd, WorkerEvent};
+use crate::worker::{BootstrapRequest, WorkerCmd, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePane {
@@ -29,6 +29,7 @@ enum ActivePane {
     Search,
     Chat,
     Settings,
+    Bootstrap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +252,17 @@ pub fn SshshipApp() -> impl IntoElement {
     let form_key = signal(String::new());
     let form_model = signal(String::new());
 
+    // Host bootstrap wizard drafts (password is masked & never sent to AI)
+    let boot_alias = signal(String::new());
+    let boot_hostname = signal(String::new());
+    let boot_port = signal("22".to_string());
+    let boot_user = signal("root".to_string());
+    let boot_proxy = signal(String::new());
+    let boot_password = signal(String::new());
+    let boot_save_keychain = signal(true);
+    let boot_setup_key = signal(true);
+    let boot_sync_terminfo = signal(true);
+
     let search_ref = element_ref();
     let chat_ref = element_ref();
 
@@ -307,6 +319,16 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
+    let toggle_bootstrap = move || {
+        if active_pane.get() == ActivePane::Bootstrap {
+            focus_chat();
+        } else {
+            chat_ref.blur();
+            search_ref.blur();
+            active_pane.set(ActivePane::Bootstrap);
+        }
+    };
+
     // Poll background worker events smoothly without blocking UI
     spawn(async move {
         loop {
@@ -356,6 +378,17 @@ pub fn SshshipApp() -> impl IntoElement {
                         for line in audit_lines {
                             push_entry(ChatEntryKind::Error, line);
                         }
+                    }
+                    WorkerEvent::BootstrapOpened(prefill) => {
+                        boot_alias.set(prefill.alias);
+                        boot_hostname.set(prefill.hostname);
+                        boot_port.set(prefill.port);
+                        boot_user.set(prefill.user);
+                        boot_proxy.set(prefill.proxy_jump.unwrap_or_default());
+                        boot_password.set(String::new());
+                        chat_ref.blur();
+                        search_ref.blur();
+                        active_pane.set(ActivePane::Bootstrap);
                     }
                     WorkerEvent::AssistantReply(reply) => {
                         push_entry(ChatEntryKind::Assistant, reply);
@@ -438,6 +471,14 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
+    let sync_terminfo_selected = move || {
+        if let Some(alias) = selected_alias.get() {
+            send_cmd(WorkerCmd::SyncTerminfo(alias));
+        } else {
+            push_entry(ChatEntryKind::System, "请先在左侧选择一个 Host。".to_string());
+        }
+    };
+
     let cycle_model = move || {
         let list = models.get();
         if list.is_empty() {
@@ -507,6 +548,43 @@ pub fn SshshipApp() -> impl IntoElement {
         focus_chat();
     };
 
+    let submit_bootstrap = move || {
+        let alias = boot_alias.get().trim().to_string();
+        let hostname = boot_hostname.get().trim().to_string();
+        let user = boot_user.get().trim().to_string();
+        if alias.is_empty() || hostname.is_empty() || user.is_empty() {
+            push_entry(
+                ChatEntryKind::Error,
+                "接入新主机失败：Alias、HostName 和 User 不能为空。".to_string(),
+            );
+            return;
+        }
+        let port = {
+            let p = boot_port.get().trim().to_string();
+            if p.is_empty() { "22".to_string() } else { p }
+        };
+        let proxy_jump = {
+            let pj = boot_proxy.get().trim().to_string();
+            if pj.is_empty() { None } else { Some(pj) }
+        };
+        let password = boot_password.get();
+        // Immediately clear plaintext password from UI signal memory
+        boot_password.set(String::new());
+
+        send_cmd(WorkerCmd::BootstrapHost(BootstrapRequest {
+            alias,
+            hostname,
+            port,
+            user,
+            proxy_jump,
+            password,
+            save_to_keychain: boot_save_keychain.get(),
+            setup_ed25519_key: boot_setup_key.get(),
+            sync_terminfo: boot_sync_terminfo.get(),
+        }));
+        focus_chat();
+    };
+
     // Global & Pane-aware keyboard shortcuts
     on_key("ctrl+q", move |_| {
         bridge().exit_requested.store(true, Ordering::SeqCst);
@@ -516,12 +594,13 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+n", move |_| reject_proposal());
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
     on_key("ctrl+p", move |_| toggle_settings());
+    on_key("ctrl+b", move |_| toggle_bootstrap());
 
     // Tab switches between Hosts list and Chat input
     on_key("tab", move |_| match active_pane.get() {
         ActivePane::Chat => focus_hosts(),
         ActivePane::Hosts | ActivePane::Search => focus_chat(),
-        ActivePane::Settings => {}
+        ActivePane::Settings | ActivePane::Bootstrap => {}
     });
 
     // Vim Ctrl+W prefix for window navigation (Ctrl+W h / l / w)
@@ -584,13 +663,18 @@ pub fn SshshipApp() -> impl IntoElement {
             focus_search();
         }
     });
+    on_key("n", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            toggle_bootstrap();
+        }
+    });
     on_key("enter", move |_| {
         if active_pane.get() == ActivePane::Hosts {
             connect_selected();
         }
     });
     on_key("escape", move |_| match active_pane.get() {
-        ActivePane::Search | ActivePane::Settings => focus_hosts(),
+        ActivePane::Search | ActivePane::Settings | ActivePane::Bootstrap => focus_hosts(),
         ActivePane::Chat => focus_hosts(),
         ActivePane::Hosts => {}
     });
@@ -847,8 +931,24 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 .px_1()
                                                 .bg(move || theme().secondary)
                                                 .text_color(move || theme().secondary_foreground)
+                                                .on_press(toggle_bootstrap)
+                                                .child(text("[+ 接入主机]")),
+                                        )
+                                        .child(
+                                            view()
+                                                .px_1()
+                                                .bg(move || theme().secondary)
+                                                .text_color(move || theme().secondary_foreground)
                                                 .on_press(inspect_selected)
                                                 .child(text("[ssh -G]")),
+                                        )
+                                        .child(
+                                            view()
+                                                .px_1()
+                                                .bg(move || theme().secondary)
+                                                .text_color(move || theme().secondary_foreground)
+                                                .on_press(sync_terminfo_selected)
+                                                .child(text("[同步Terminfo]")),
                                         )
                                         .child(
                                             view()
@@ -858,7 +958,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 .on_press(move || {
                                                     send_cmd(WorkerCmd::RollbackLatest)
                                                 })
-                                                .child(text("[回滚备份]")),
+                                                .child(text("[回滚]")),
                                         ),
                                 ),
                         ),
@@ -1094,7 +1194,218 @@ pub fn SshshipApp() -> impl IntoElement {
                             },
                         ))
                         .child(when(
-                            move || active_pane.get() != ActivePane::Settings,
+                            move || active_pane.get() == ActivePane::Bootstrap,
+                            move || {
+                                view()
+                                    .flex_1()
+                                    .flex_col()
+                                    .gap_1()
+                                    .p_1()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .justify_between()
+                                            .child(
+                                                text("🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）")
+                                                    .text_color(move || theme().primary),
+                                            )
+                                            .child(
+                                                view()
+                                                    .px_1()
+                                                    .bg(move || theme().secondary)
+                                                    .text_color(move || {
+                                                        theme().secondary_foreground
+                                                    })
+                                                    .on_press(focus_chat)
+                                                    .child(text("[返回 Esc]")),
+                                            ),
+                                    )
+                                    .child(
+                                        text("安全红线：此处输入的密码仅本地写入 macOS 钥匙串并通过 SSH_ASKPASS 传密，绝不进入 AI 对话上下文。")
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text("别名 Alias : "))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .value(move || boot_alias.get())
+                                                    .placeholder("如 prod-web")
+                                                    .on_change(move |s: &str| {
+                                                        boot_alias.set(s.to_owned())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text("地址 Host  : "))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .value(move || boot_hostname.get())
+                                                    .placeholder("IP 或域名，如 10.0.1.30")
+                                                    .on_change(move |s: &str| {
+                                                        boot_hostname.set(s.to_owned())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text("端口 Port  : "))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .value(move || boot_port.get())
+                                                    .placeholder("22")
+                                                    .on_change(move |s: &str| {
+                                                        boot_port.set(s.to_owned())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text("用户 User  : "))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .value(move || boot_user.get())
+                                                    .placeholder("如 root / deploy")
+                                                    .on_change(move |s: &str| {
+                                                        boot_user.set(s.to_owned())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text("跳板 Jump  : "))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .value(move || boot_proxy.get())
+                                                    .placeholder("可选 ProxyJump 别名，留空直连")
+                                                    .on_change(move |s: &str| {
+                                                        boot_proxy.set(s.to_owned())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text("密码 Pass  : "))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .masked(true)
+                                                    .value(move || boot_password.get())
+                                                    .placeholder("初始登录密码（掩码显示，绝不发给 AI）")
+                                                    .on_change(move |s: &str| {
+                                                        boot_password.set(s.to_owned())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .gap_1()
+                                            .pt_1()
+                                            .child(
+                                                view()
+                                                    .on_press(move || {
+                                                        boot_save_keychain
+                                                            .update(|v| *v = !*v);
+                                                    })
+                                                    .child(text(move || {
+                                                        let mark = if boot_save_keychain.get() {
+                                                            "☑"
+                                                        } else {
+                                                            "☐"
+                                                        };
+                                                        format!(
+                                                            "{mark} 密码存入 macOS 钥匙串 (sshship.ssh.password)"
+                                                        )
+                                                    })),
+                                            )
+                                            .child(
+                                                view()
+                                                    .on_press(move || {
+                                                        boot_setup_key.update(|v| *v = !*v);
+                                                    })
+                                                    .child(text(move || {
+                                                        let mark = if boot_setup_key.get() {
+                                                            "☑"
+                                                        } else {
+                                                            "☐"
+                                                        };
+                                                        let alias = boot_alias.get();
+                                                        let suffix = if alias.trim().is_empty() {
+                                                            "<alias>"
+                                                        } else {
+                                                            alias.trim()
+                                                        };
+                                                        format!(
+                                                            "{mark} 生成独立 ed25519 密钥 (~/.ssh/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
+                                                        )
+                                                    })),
+                                            )
+                                            .child(
+                                                view()
+                                                    .on_press(move || {
+                                                        boot_sync_terminfo
+                                                            .update(|v| *v = !*v);
+                                                    })
+                                                    .child(text(move || {
+                                                        let mark = if boot_sync_terminfo.get() {
+                                                            "☑"
+                                                        } else {
+                                                            "☐"
+                                                        };
+                                                        let term = std::env::var("TERM")
+                                                            .unwrap_or_else(|_| {
+                                                                "xterm-ghostty".to_string()
+                                                            });
+                                                        format!(
+                                                            "{mark} 同步本地终端 Terminfo ({term}) 到远端 ~/.terminfo"
+                                                        )
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_2()
+                                            .pt_1()
+                                            .child(
+                                                view()
+                                                    .px_2()
+                                                    .bg(move || theme().primary)
+                                                    .text_color(move || {
+                                                        theme().primary_foreground
+                                                    })
+                                                    .on_press(submit_bootstrap)
+                                                    .child(text("[执行接入并写入配置]")),
+                                            ),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                !matches!(
+                                    active_pane.get(),
+                                    ActivePane::Settings | ActivePane::Bootstrap
+                                )
+                            },
                             move || {
                                 view()
                                     .flex_1()
@@ -1347,14 +1658,17 @@ pub fn SshshipApp() -> impl IntoElement {
                 .child(
                     text(move || match active_pane.get() {
                         ActivePane::Hosts => {
-                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Tab 切对话 · Ctrl+P API配置 · Ctrl+Q 退出"
+                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · n 接入新主机 · Tab 切对话 · Ctrl+P API配置"
                         }
                         ActivePane::Search => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         ActivePane::Chat => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Ctrl+W h 切主机 · Ctrl+Y/N 审批 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Ctrl+W h 切主机 · Ctrl+B 接入新主机 · Ctrl+P API配置"
                         }
                         ActivePane::Settings => {
-                            "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回对话"
+                            "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"
+                        }
+                        ActivePane::Bootstrap => {
+                            "BOOTSTRAP · 掩码输入密码安全存入 Keychain + 独立密钥 ssh-copy-id · Esc 返回"
                         }
                     })
                     .text_color(move || theme().muted_foreground),

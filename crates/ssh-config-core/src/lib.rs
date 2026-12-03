@@ -1,14 +1,23 @@
 //! `ssh-config-core`: Lossless OpenSSH `~/.ssh/config` engine for `sshship`.
 
+pub mod bootstrap;
 pub mod cst;
 pub mod diff;
 pub mod edit;
+pub mod keychain;
 pub mod safe_io;
 pub mod validator;
 
+pub use bootstrap::{
+    ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, copy_public_key_with_askpass,
+    ensure_ed25519_key, resolve_auth_strategy, sanitize_alias_for_key, sync_terminfo,
+};
 pub use cst::{Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MatchBlock};
 pub use diff::unified_diff;
 pub use edit::{AuditWarning, DirectiveSpec, EditError, is_multi_value_directive};
+pub use keychain::{
+    KEYCHAIN_SERVICE, KeychainError, delete_password, get_password, keychain_account, set_password,
+};
 pub use safe_io::{SafeIoError, WriteReceipt, check_permissions, list_backups, restore_backup, write_config_safely};
 pub use validator::{EffectiveConfig, ValidationError, inspect_effective_config, validate_config_str};
 
@@ -168,5 +177,18 @@ Host *
         assert_eq!(std::fs::read_to_string(&target).unwrap(), v1);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keychain_account_and_alias_sanitization() {
+        assert_eq!(
+            keychain_account("deploy", "10.0.1.25", ""),
+            "deploy@10.0.1.25:22"
+        );
+        assert_eq!(
+            keychain_account("root", "119.45.214.115", "22022"),
+            "root@119.45.214.115:22022"
+        );
+        assert_eq!(sanitize_alias_for_key("prod web/01"), "prod_web_01");
     }
 }

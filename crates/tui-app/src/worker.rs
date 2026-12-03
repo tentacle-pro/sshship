@@ -5,14 +5,31 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use ssh_agent_core::{AgentEvent, AgentSession, ChangeProposal, LlmConfig, OpenAiClient};
+use ssh_agent_core::{
+    AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient,
+};
 use ssh_config_core::{
-    ConfigDocument, HostSummary, check_permissions, inspect_effective_config, list_backups,
-    restore_backup,
+    ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, check_permissions,
+    copy_public_key_with_askpass, delete_password, ensure_ed25519_key, inspect_effective_config,
+    keychain_account, list_backups, restore_backup, set_password, sync_terminfo,
+    write_config_safely,
 };
 
 use crate::cli::CliOptions;
 use crate::config::{AppConfig, ProviderProfile, save_config};
+
+#[derive(Debug, Clone)]
+pub struct BootstrapRequest {
+    pub alias: String,
+    pub hostname: String,
+    pub port: String,
+    pub user: String,
+    pub proxy_jump: Option<String>,
+    pub password: String,
+    pub save_to_keychain: bool,
+    pub setup_ed25519_key: bool,
+    pub sync_terminfo: bool,
+}
 
 #[derive(Debug)]
 pub enum WorkerCmd {
@@ -21,6 +38,8 @@ pub enum WorkerCmd {
         providers: Vec<ProviderProfile>,
         active_idx: usize,
     },
+    BootstrapHost(BootstrapRequest),
+    SyncTerminfo(String),
     DiscoverModels,
     SelectModel(String),
     SendMessage(String),
@@ -53,6 +72,7 @@ pub enum WorkerEvent {
         audit_lines: Vec<String>,
         perm_warning: Option<String>,
     },
+    BootstrapOpened(BootstrapPrefill),
     AssistantReply(String),
     ToolLog(String),
     SystemLog(String),
@@ -186,6 +206,28 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     }
                 }
             }
+            WorkerCmd::BootstrapHost(req) => {
+                run_host_bootstrap(&opts, &mut session, req, &evt_tx);
+            }
+            WorkerCmd::SyncTerminfo(alias) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
+                        "正在同步本地 Terminfo 至 `{alias}` ..."
+                    )));
+                    match sync_terminfo(&opts.config_path, &alias, &exe) {
+                        Ok(term) => {
+                            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                                "已同步 `{term}` terminfo 至 `{alias}`（~/.terminfo）"
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = evt_tx.send(WorkerEvent::Error(format!(
+                                "同步 Terminfo 到 `{alias}` 失败: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
             WorkerCmd::DiscoverModels => {
                 discover_and_select(
                     &mut session,
@@ -259,6 +301,9 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                         }
                         AgentEvent::ProposalReady(proposal) => {
                             let _ = evt_tx.send(WorkerEvent::ProposalChanged(Some(proposal)));
+                        }
+                        AgentEvent::BootstrapRequested(prefill) => {
+                            let _ = evt_tx.send(WorkerEvent::BootstrapOpened(prefill));
                         }
                         AgentEvent::AssistantMessage(reply) => {
                             if !reply.trim().is_empty() {
@@ -404,6 +449,164 @@ async fn discover_and_select(
                 "未连接 [{}] ({}) — 按 Ctrl+P 可在界面直接配置 API: {e}",
                 profile.name, profile.base_url
             )));
+        }
+    }
+}
+
+fn run_host_bootstrap(
+    opts: &CliOptions,
+    session: &mut AgentSession,
+    req: BootstrapRequest,
+    evt_tx: &Sender<WorkerEvent>,
+) {
+    let port = if req.port.trim().is_empty() {
+        "22".to_string()
+    } else {
+        req.port.trim().to_string()
+    };
+    let account = keychain_account(&req.user, &req.hostname, &port);
+    let has_password = !req.password.is_empty();
+    let mut temp_keychain_stored = false;
+
+    // 1. Store password in macOS Keychain if requested (or temporarily for ssh-copy-id)
+    if has_password && (req.save_to_keychain || req.setup_ed25519_key) {
+        match set_password(&account, &req.password) {
+            Ok(()) => {
+                if req.save_to_keychain {
+                    let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                        "已将密码安全存入 macOS 钥匙串 (sshship.ssh.password / {account})"
+                    )));
+                } else {
+                    temp_keychain_stored = true;
+                }
+            }
+            Err(e) => {
+                let _ = evt_tx.send(WorkerEvent::Error(format!("写入钥匙串失败: {e}")));
+                return;
+            }
+        }
+    }
+
+    // 2. Generate independent ed25519 key & deploy via ssh-copy-id using SSH_ASKPASS
+    let mut identity_tilde: Option<String> = None;
+    if req.setup_ed25519_key {
+        match ensure_ed25519_key(&req.alias) {
+            Ok(outcome) => {
+                let tilde = outcome.tilde_path();
+                let action = match &outcome {
+                    KeyGenOutcome::Created(_) => "已生成独立 ed25519 密钥",
+                    KeyGenOutcome::Reused(_) => "复用已有独立密钥",
+                };
+                let _ = evt_tx.send(WorkerEvent::SuccessLog(format!("{action}: {tilde}")));
+
+                if has_password {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
+                            "正在通过 SSH_ASKPASS 执行 ssh-copy-id 部署公钥至 {}@{}:{port} ...",
+                            req.user, req.hostname
+                        )));
+                        match copy_public_key_with_askpass(
+                            outcome.private_key_path(),
+                            &req.user,
+                            &req.hostname,
+                            &port,
+                            req.proxy_jump.as_deref(),
+                            &exe,
+                            &account,
+                        ) {
+                            Ok(_) => {
+                                let _ = evt_tx.send(WorkerEvent::SuccessLog(
+                                    "ssh-copy-id 公钥部署成功！".to_string(),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::Error(format!(
+                                    "ssh-copy-id 失败（仍将继续写入配置）: {e}"
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    let _ = evt_tx.send(WorkerEvent::SystemLog(
+                        "未填写密码，已跳过 ssh-copy-id（可稍后手动复制公钥）。".to_string(),
+                    ));
+                }
+
+                identity_tilde = Some(tilde);
+            }
+            Err(e) => {
+                let _ = evt_tx.send(WorkerEvent::Error(format!("生成独立密钥失败: {e}")));
+                if temp_keychain_stored {
+                    let _ = delete_password(&account);
+                }
+                return;
+            }
+        }
+    }
+
+    if temp_keychain_stored {
+        let _ = delete_password(&account);
+    }
+
+    // 3. Upsert host into ~/.ssh/config safely (ssh -G validated + backup + 0600 atomic write)
+    let current = read_config_or_empty(&opts.config_path);
+    let mut doc = ConfigDocument::parse(&current);
+    let mut directives = vec![
+        DirectiveSpec::new("HostName", req.hostname.trim()),
+        DirectiveSpec::new("User", req.user.trim()),
+    ];
+    if port != "22" {
+        directives.push(DirectiveSpec::new("Port", &port));
+    }
+    if let Some(pj) = &req.proxy_jump
+        && !pj.trim().is_empty()
+    {
+        directives.push(DirectiveSpec::new("ProxyJump", pj.trim()));
+    }
+    if let Some(id_path) = identity_tilde {
+        directives.push(DirectiveSpec::new("IdentityFile", id_path));
+        directives.push(DirectiveSpec::new("IdentitiesOnly", "yes"));
+    }
+    directives.push(DirectiveSpec::new("StrictHostKeyChecking", "accept-new"));
+
+    if let Err(e) = doc.upsert_host(req.alias.trim(), &directives) {
+        let _ = evt_tx.send(WorkerEvent::Error(format!("构建 Host 配置失败: {e}")));
+        return;
+    }
+
+    let next_content = doc.to_config_string();
+    match write_config_safely(&opts.config_path, &opts.backup_dir, &next_content, req.alias.trim()) {
+        Ok(receipt) => {
+            session.sync_config_content(next_content.clone());
+            emit_config_snapshot(&opts.config_path, &next_content, evt_tx);
+            let bak = receipt
+                .backup_path
+                .map(|p| format!("（备份：{}）", p.display()))
+                .unwrap_or_default();
+            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                "主机 `{}` 接入完成并已写入配置{bak}",
+                req.alias
+            )));
+            if req.sync_terminfo
+                && let Ok(exe) = std::env::current_exe()
+            {
+                match sync_terminfo(&opts.config_path, req.alias.trim(), &exe) {
+                    Ok(term) => {
+                        let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                            "已同步 `{term}` terminfo 至 `{}`",
+                            req.alias
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::Error(format!(
+                            "Terminfo 同步未成功（不影响 SSH 连接）: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error(format!("写入配置失败: {e}")));
         }
     }
 }

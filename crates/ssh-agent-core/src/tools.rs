@@ -21,12 +21,23 @@ pub struct ChangeProposal {
     pub audit_warnings: Vec<AuditWarning>,
 }
 
+/// Pre-filled parameters for the TUI secure host bootstrap wizard (password is NEVER included here).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootstrapPrefill {
+    pub alias: String,
+    pub hostname: String,
+    pub port: String,
+    pub user: String,
+    pub proxy_jump: Option<String>,
+}
+
 /// Outcome of executing a single tool call.
 #[derive(Debug, Clone)]
 pub struct ToolExecution {
     pub output: String,
     pub ok: bool,
     pub proposal: Option<ChangeProposal>,
+    pub bootstrap_prefill: Option<BootstrapPrefill>,
 }
 
 /// OpenAI-compatible JSON schemas for all tools available to the local LLM.
@@ -158,6 +169,24 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "request_host_bootstrap",
+                "description": "当用户需要接入新主机并存入 macOS 钥匙串、生成独立 ed25519 密钥并 ssh-copy-id 部署公钥时调用。此工具会在 TUI 弹出带掩码密码框的安全向导并预填参数（绝不在此参数中传密码）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "alias": { "type": "string", "description": "主机别名，如 prod-web" },
+                        "hostname": { "type": "string", "description": "IP 或域名" },
+                        "port": { "type": "string", "description": "SSH 端口，默认 22" },
+                        "user": { "type": "string", "description": "登录用户名" },
+                        "proxy_jump": { "type": "string", "description": "可选跳板机别名" }
+                    },
+                    "required": ["alias", "hostname", "user"]
+                }
+            }
+        }),
     ]
 }
 
@@ -174,6 +203,7 @@ pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecu
                 output: format!("工具参数 JSON 解析失败: {e}"),
                 ok: false,
                 proposal: None,
+                bootstrap_prefill: None,
             };
         }
     };
@@ -311,6 +341,47 @@ pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecu
                 &doc,
             )
         }
+        "request_host_bootstrap" => {
+            let Some(alias) = args.get("alias").and_then(Value::as_str) else {
+                return err_exec("缺少参数 `alias`");
+            };
+            let Some(hostname) = args.get("hostname").and_then(Value::as_str) else {
+                return err_exec("缺少参数 `hostname`");
+            };
+            let Some(user) = args.get("user").and_then(Value::as_str) else {
+                return err_exec("缺少参数 `user`");
+            };
+            let port = args
+                .get("port")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("22")
+                .to_string();
+            let proxy_jump = args
+                .get("proxy_jump")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+
+            let prefill = BootstrapPrefill {
+                alias: alias.to_string(),
+                hostname: hostname.to_string(),
+                port,
+                user: user.to_string(),
+                proxy_jump,
+            };
+            ToolExecution {
+                output: serde_json::json!({
+                    "wizard_opened": true,
+                    "prefill": prefill,
+                    "note": "已在 TUI 中弹出安全新主机引导向导并预填好上述参数。请告知用户在掩码密码框中输入初始密码，即可安全存入 macOS 钥匙串、生成独立 ed25519 密钥并完成 ssh-copy-id 与配置写入。"
+                })
+                .to_string(),
+                ok: true,
+                proposal: None,
+                bootstrap_prefill: Some(prefill),
+            }
+        }
         other => err_exec(format!("未知工具 `{other}`")),
     }
 }
@@ -367,6 +438,7 @@ fn build_proposal(
         output: serde_json::to_string_pretty(&output).unwrap_or_default(),
         ok: validation_ok,
         proposal: Some(proposal),
+        bootstrap_prefill: None,
     }
 }
 
@@ -375,6 +447,7 @@ fn ok_exec(output: String) -> ToolExecution {
         output,
         ok: true,
         proposal: None,
+        bootstrap_prefill: None,
     }
 }
 
@@ -383,5 +456,6 @@ fn err_exec(msg: impl Into<String>) -> ToolExecution {
         output: msg.into(),
         ok: false,
         proposal: None,
+        bootstrap_prefill: None,
     }
 }

@@ -25,6 +25,7 @@ use nsh_platform_tui::{
     run_app,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
+use ssh_config_core::{ASKPASS_ACCOUNT_ENV, AuthStrategy, get_password, resolve_auth_strategy};
 
 use crate::cli::{CliAction, help_text, parse_cli};
 use crate::ui::{SshshipApp, bridge, init_bridge, push_host_log, reset_exit_flags};
@@ -154,6 +155,19 @@ fn translate_event(ev: Event) -> Option<RunEvent> {
 }
 
 fn main() -> ExitCode {
+    // Hidden SSH_ASKPASS helper mode: invoked by OpenSSH when authenticating via macOS Keychain.
+    if let Ok(account) = std::env::var(ASKPASS_ACCOUNT_ENV)
+        && !account.trim().is_empty()
+    {
+        return match get_password(&account) {
+            Ok(Some(pw)) => {
+                println!("{pw}");
+                ExitCode::SUCCESS
+            }
+            _ => ExitCode::FAILURE,
+        };
+    }
+
     env_logger::init();
 
     let opts = match parse_cli() {
@@ -224,12 +238,35 @@ fn main() -> ExitCode {
         let pending = bridge().pending_ssh_alias.lock().unwrap().take();
         match pending {
             Some(alias) => {
-                println!("sshship: connecting to `{alias}` ...");
-                let status = Command::new("ssh")
-                    .arg("-F")
-                    .arg(&opts.config_path)
-                    .arg(&alias)
-                    .status();
+                let strategy = resolve_auth_strategy(&opts.config_path, &alias)
+                    .unwrap_or(AuthStrategy::InteractivePrompt);
+                let mut cmd = Command::new("ssh");
+                cmd.arg("-F").arg(&opts.config_path).arg(&alias);
+
+                match &strategy {
+                    AuthStrategy::PrivateKey { key_path } => {
+                        println!(
+                            "sshship: connecting to `{alias}` using private key ({}) ...",
+                            key_path.display()
+                        );
+                    }
+                    AuthStrategy::KeychainPassword { account } => {
+                        println!(
+                            "sshship: connecting to `{alias}` using macOS Keychain ({account}) ..."
+                        );
+                        if let Ok(exe) = std::env::current_exe() {
+                            cmd.env("SSH_ASKPASS", exe)
+                                .env("SSH_ASKPASS_REQUIRE", "force")
+                                .env(ASKPASS_ACCOUNT_ENV, account)
+                                .env("DISPLAY", ":0");
+                        }
+                    }
+                    AuthStrategy::InteractivePrompt => {
+                        println!("sshship: connecting to `{alias}` (interactive auth) ...");
+                    }
+                }
+
+                let status = cmd.status();
                 let note = match status {
                     Ok(s) if s.success() => format!("🔌 SSH 会话 `{alias}` 已正常断开。"),
                     Ok(s) => format!(

@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::client::{ChatMessage, ClientError, OpenAiClient};
 use crate::skills::build_system_prompt;
-use crate::tools::{ChangeProposal, execute_tool, tool_definitions};
+use crate::tools::{BootstrapPrefill, ChangeProposal, execute_tool, tool_definitions};
 
 const MAX_TOOL_ROUNDS: usize = 6;
 
@@ -16,6 +16,7 @@ pub enum AgentEvent {
     ToolCall { name: String, arguments: String },
     ToolResult { name: String, ok: bool },
     ProposalReady(ChangeProposal),
+    BootstrapRequested(BootstrapPrefill),
     AssistantMessage(String),
 }
 
@@ -125,6 +126,10 @@ impl AgentSession {
                     );
                     on_event(AgentEvent::ProposalReady(proposal.clone()));
                     self.pending_proposal = Some(proposal);
+                }
+
+                if let Some(prefill) = exec.bootstrap_prefill {
+                    on_event(AgentEvent::BootstrapRequested(prefill));
                 }
 
                 self.messages

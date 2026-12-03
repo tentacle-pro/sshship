@@ -9,3 +9,5 @@
 - `src/diff.rs`：Unified Diff 生成，供 TUI 审批预览。
 - `src/validator.rs`：调用系统 `ssh -G -F` 做真实 OpenSSH 语法与生效配置校验。
 - `src/safe_io.rs`：权限检查（`0600`）、时间戳备份、同目录原子写回与回滚。
+- `src/keychain.rs`：macOS 原生 `security-framework` Keychain 读写（Service `sshship.ssh.password`，Account `<user>@<hostname>:<port>`）。
+- `src/bootstrap.rs`：3 级认证优先级解析（私钥文件 → Keychain → 终端交互）、独立 ed25519 密钥生成与 `SSH_ASKPASS` 无感 `ssh-copy-id`。
