@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod cst;
 pub mod diff;
 pub mod edit;
+pub mod jump;
 pub mod keychain;
 pub mod safe_io;
 pub mod validator;
@@ -18,6 +19,7 @@ pub use bootstrap::{
 pub use cst::{Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MatchBlock};
 pub use diff::unified_diff;
 pub use edit::{AuditWarning, DirectiveSpec, EditError, is_multi_value_directive};
+pub use jump::{JumpChain, JumpHop};
 pub use keychain::{
     KEYCHAIN_SERVICE, KeychainError, delete_password, get_password, keychain_account, set_password,
 };
@@ -300,6 +302,99 @@ Host *
         assert!(
             !cleared.iter().any(|w| w.code == "MISSING_IDENTITY_FILE"),
             "pending key should suppress MISSING_IDENTITY_FILE, got: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_jump_chain_handles_direct_comma_and_nested_hops() {
+        let cfg = "\
+Host bastion-a
+  HostName 1.2.3.4
+  User ops
+
+Host bastion-b
+  HostName 10.0.0.2
+  User admin
+  Port 2222
+  ProxyJump bastion-a
+
+Host target-nested
+  HostName 10.0.1.5
+  User deploy
+  ProxyJump bastion-b
+
+Host target-comma
+  HostName 10.0.2.9
+  ProxyJump jumpuser@bastion-a:2200,external-gw
+
+Host target-none
+  HostName 10.0.3.1
+  ProxyJump none
+";
+        let doc = ConfigDocument::parse(cfg);
+
+        // Direct host
+        let direct = doc.resolve_jump_chain("bastion-a");
+        assert!(!direct.has_jump);
+        assert!(direct.cycle_error.is_none());
+        assert_eq!(direct.hops.len(), 1);
+        assert_eq!(direct.hops[0].alias, "bastion-a");
+        assert!(direct.hops[0].is_target);
+
+        // Nested chain: bastion-a -> bastion-b -> target-nested
+        let nested = doc.resolve_jump_chain("target-nested");
+        assert!(nested.has_jump);
+        assert!(nested.cycle_error.is_none());
+        let aliases: Vec<&str> = nested.hops.iter().map(|h| h.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["bastion-a", "bastion-b", "target-nested"]);
+        assert_eq!(nested.hops[0].endpoint.as_deref(), Some("ops@1.2.3.4"));
+        assert_eq!(nested.hops[1].endpoint.as_deref(), Some("admin@10.0.0.2:2222"));
+
+        // Comma-separated chain with user@host:port override & undefined external hop
+        let comma = doc.resolve_jump_chain("target-comma");
+        let comma_aliases: Vec<&str> = comma.hops.iter().map(|h| h.alias.as_str()).collect();
+        assert_eq!(comma_aliases, vec!["bastion-a", "external-gw", "target-comma"]);
+        assert_eq!(
+            comma.hops[0].endpoint.as_deref(),
+            Some("jumpuser@1.2.3.4:2200")
+        );
+        assert!(!comma.hops[1].is_defined);
+
+        // ProxyJump none
+        let none_jump = doc.resolve_jump_chain("target-none");
+        assert!(!none_jump.has_jump);
+        assert_eq!(none_jump.hops.len(), 1);
+    }
+
+    #[test]
+    fn resolve_jump_chain_detects_self_and_indirect_cycles_and_audits() {
+        let cfg = "\
+Host loop-self
+  HostName 10.0.0.1
+  ProxyJump loop-self
+
+Host node-a
+  HostName 10.0.0.2
+  ProxyJump node-b
+
+Host node-b
+  HostName 10.0.0.3
+  ProxyJump node-a
+";
+        let doc = ConfigDocument::parse(cfg);
+
+        let self_chain = doc.resolve_jump_chain("loop-self");
+        assert!(self_chain.cycle_error.is_some());
+        assert!(self_chain.hops.iter().any(|h| h.is_cycle_node));
+
+        let indirect = doc.resolve_jump_chain("node-a");
+        assert!(indirect.cycle_error.is_some());
+        assert!(indirect.hops.iter().any(|h| h.is_cycle_node));
+
+        let warnings = doc.audit_warnings();
+        assert!(
+            warnings.iter().any(|w| w.code == "PROXY_JUMP_CYCLE"),
+            "expected PROXY_JUMP_CYCLE audit warning, got: {warnings:?}"
         );
     }
 }

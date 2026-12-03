@@ -240,6 +240,24 @@ impl ConfigDocument {
                         }
                     }
                 }
+
+                // Check for circular ProxyJump chains on concrete host blocks
+                if !h.is_catch_all_wildcard()
+                    && let Some(primary) = h.patterns.first()
+                    && !primary.contains('*')
+                    && !primary.contains('?')
+                    && !primary.starts_with('!')
+                {
+                    let chain = self.resolve_jump_chain(primary);
+                    if let Some(cycle) = chain.cycle_error {
+                        warnings.push(AuditWarning {
+                            code: "PROXY_JUMP_CYCLE".to_string(),
+                            message: format!(
+                                "Circular `ProxyJump` detected for `Host {primary}`: {cycle}."
+                            ),
+                        });
+                    }
+                }
             }
         }
 

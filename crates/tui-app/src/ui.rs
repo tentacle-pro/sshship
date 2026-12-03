@@ -2253,6 +2253,135 @@ pub fn SshshipApp() -> impl IntoElement {
                             ),
                         )
                         .child(
+                            // Jump Path & Cycle Inspector panel below config preview
+                            view()
+                                .flex_col()
+                                .border_t_1()
+                                .border_color(move || theme().border)
+                                .pt_1()
+                                .child(dynamic(move || {
+                                    let Some(alias) = selected_alias.get() else {
+                                        return view().flex_col();
+                                    };
+                                    let is_wc = hosts
+                                        .get()
+                                        .iter()
+                                        .find(|h| h.alias == alias)
+                                        .is_some_and(|h| h.is_wildcard);
+                                    if is_wc {
+                                        return view().flex_col().child(
+                                            text(tr(
+                                                lang.get(),
+                                                "JUMP PATH · Wildcard rule (not connectable)",
+                                                "跳转路径 · 通配规则（不可连接）",
+                                            ))
+                                            .whitespace_nowrap()
+                                            .text_color(move || theme().muted_foreground),
+                                        );
+                                    }
+
+                                    let raw = raw_config.get();
+                                    let chain =
+                                        ConfigDocument::parse(&raw).resolve_jump_chain(&alias);
+                                    let cur_lang = lang.get();
+                                    let has_cycle = chain.cycle_error.is_some();
+                                    let hop_count = chain.hops.len().saturating_sub(1);
+
+                                    let header = if has_cycle {
+                                        tr(
+                                            cur_lang,
+                                            "✕ JUMP PATH · CYCLE DETECTED",
+                                            "✕ 跳转路径 · 检测到回环",
+                                        )
+                                        .to_string()
+                                    } else if chain.has_jump {
+                                        match cur_lang {
+                                            Lang::Zh => format!("跳转路径 · {hop_count} 跳"),
+                                            Lang::En => format!(
+                                                "JUMP PATH · {hop_count} {}",
+                                                if hop_count == 1 { "hop" } else { "hops" }
+                                            ),
+                                        }
+                                    } else {
+                                        tr(cur_lang, "JUMP PATH · Direct", "跳转路径 · 直连")
+                                            .to_string()
+                                    };
+
+                                    let mut rows: Vec<(String, u8)> = Vec::new();
+                                    // tone: 0 = muted, 1 = normal, 2 = primary (target), 3 = destructive (cycle)
+                                    rows.push((
+                                        tr(cur_lang, "Local", "本机").to_string(),
+                                        0,
+                                    ));
+
+                                    for (idx, hop) in chain.hops.iter().enumerate() {
+                                        let indent = "  ".repeat(idx.min(6));
+                                        let ep = hop
+                                            .endpoint
+                                            .as_deref()
+                                            .map(|e| format!(" ({e})"))
+                                            .unwrap_or_default();
+                                        let tag = if hop.is_cycle_node {
+                                            tr(cur_lang, " [LOOP]", " [回环]")
+                                        } else if hop.is_target {
+                                            tr(cur_lang, " [target]", " [当前主机]")
+                                        } else if !hop.is_defined {
+                                            tr(cur_lang, " [external]", " [外部]")
+                                        } else {
+                                            ""
+                                        };
+                                        let line = format!("{indent}└─▶ {}{ep}{tag}", hop.alias);
+                                        let tone = if hop.is_cycle_node {
+                                            3
+                                        } else if hop.is_target {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        rows.push((line, tone));
+                                    }
+
+                                    if let Some(cycle) = &chain.cycle_error {
+                                        let msg = match cur_lang {
+                                            Lang::Zh => format!("✕ 回环链路: {cycle}"),
+                                            Lang::En => format!("✕ Cycle: {cycle}"),
+                                        };
+                                        rows.push((msg, 3));
+                                    }
+
+                                    if let Some(cmd) = &chain.proxy_command {
+                                        rows.push((format!("ProxyCommand: {cmd}"), 0));
+                                    }
+
+                                    let is_jump = chain.has_jump;
+                                    view()
+                                        .flex_col()
+                                        .child(
+                                            text(header)
+                                                .whitespace_nowrap()
+                                                .text_color(move || {
+                                                    if has_cycle {
+                                                        theme().destructive
+                                                    } else if is_jump {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().muted_foreground
+                                                    }
+                                                }),
+                                        )
+                                        .children(rows.into_iter().map(|(line, tone)| {
+                                            text(line)
+                                                .whitespace_nowrap()
+                                                .text_color(move || match tone {
+                                                    3 => theme().destructive,
+                                                    2 => theme().primary,
+                                                    0 => theme().muted_foreground,
+                                                    _ => theme().foreground,
+                                                })
+                                        }))
+                                })),
+                        )
+                        .child(
                             view()
                                 .border_t_1()
                                 .border_color(move || theme().border)
