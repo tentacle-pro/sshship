@@ -545,6 +545,23 @@ pub fn SshshipApp() -> impl IntoElement {
                 .map(|h| h.alias)
         });
         if let Some(target) = alias {
+            let is_wildcard = hosts
+                .get()
+                .iter()
+                .find(|h| h.alias == target)
+                .is_some_and(|h| h.is_wildcard);
+            if is_wildcard {
+                let msg = match lang.get() {
+                    Lang::Zh => format!(
+                        "`{target}` 是通配/托底规则（非真实主机），不可直连，仅作配置预览。"
+                    ),
+                    Lang::En => format!(
+                        "`{target}` is a wildcard/catch-all pattern (not a real host) and cannot be connected directly."
+                    ),
+                };
+                push_entry(ChatEntryKind::Error, msg);
+                return;
+            }
             save_snapshot();
             *bridge().pending_ssh_alias.lock().unwrap() = Some(target);
             bridge().exit_requested.store(true, Ordering::SeqCst);
@@ -2131,7 +2148,25 @@ pub fn SshshipApp() -> impl IntoElement {
                         .gap_1()
                         .child(
                             text(move || match selected_alias.get() {
-                                Some(alias) => format!("CONFIG · {alias}"),
+                                Some(alias) => {
+                                    let is_wc = hosts
+                                        .get()
+                                        .iter()
+                                        .find(|h| h.alias == alias)
+                                        .is_some_and(|h| h.is_wildcard);
+                                    if is_wc {
+                                        format!(
+                                            "CONFIG · {alias} {}",
+                                            tr(
+                                                lang.get(),
+                                                "[Wildcard · Not connectable]",
+                                                "[通配规则 · 不可直连]"
+                                            )
+                                        )
+                                    } else {
+                                        format!("CONFIG · {alias}")
+                                    }
+                                }
                                 None => tr(
                                     lang.get(),
                                     "CONFIG · No host selected",
