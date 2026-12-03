@@ -484,11 +484,14 @@ pub fn SshshipApp() -> impl IntoElement {
                     }
                     WorkerEvent::Busy(is_busy) => {
                         busy.set(is_busy);
+                        // Only arm Ctrl+Y / Ctrl+N approval once the AI turn has finished so the
+                        // worker is immediately ready to process ConfirmProposal without queuing.
+                        let ready = !is_busy && proposal.get().is_some();
+                        bridge().has_pending_proposal.store(ready, Ordering::SeqCst);
                     }
                     WorkerEvent::ProposalChanged(p) => {
-                        bridge()
-                            .has_pending_proposal
-                            .store(p.is_some(), Ordering::SeqCst);
+                        let ready = !busy.get() && p.is_some();
+                        bridge().has_pending_proposal.store(ready, Ordering::SeqCst);
                         proposal.set(p);
                     }
                     WorkerEvent::ProposalWritten {
@@ -623,13 +626,25 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let confirm_proposal = move || {
-        if proposal.get().is_some() {
+        if !busy.get()
+            && proposal.get().is_some()
+            && bridge()
+                .has_pending_proposal
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
             send_cmd(WorkerCmd::ConfirmProposal);
         }
     };
 
     let reject_proposal = move || {
-        if proposal.get().is_some() {
+        if !busy.get()
+            && proposal.get().is_some()
+            && bridge()
+                .has_pending_proposal
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
             send_cmd(WorkerCmd::RejectProposal);
         }
     };
@@ -1928,7 +1943,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                         ),
                                     )
                                     .child(when(
-                                        move || proposal.get().is_some(),
+                                        move || !busy.get() && proposal.get().is_some(),
                                         move || {
                                             let p = proposal.get().unwrap();
                                             let badge = if p.validation_ok {

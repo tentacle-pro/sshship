@@ -138,19 +138,28 @@ fn translate_event(ev: Event) -> Option<RunEvent> {
                 bridge().esc_to_hosts_requested.store(true, Ordering::SeqCst);
                 return Some(RunEvent::Redraw);
             }
-            // Intercept Ctrl+Y / Ctrl+N globally when a proposal is pending so focused inputs
-            // (which bind Ctrl+Y/Ctrl+N to Emacs yank/next) never swallow approval shortcuts.
+            // Intercept Ctrl+Y / Ctrl+N globally when a proposal is ready for confirmation.
+            // Atomically consume `has_pending_proposal` so rapid repeated presses never queue duplicates.
             if matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
                 && modifiers.contains(KeyModifiers::CONTROL)
                 && !modifiers.contains(KeyModifiers::ALT)
                 && !modifiers.contains(KeyModifiers::SHIFT)
-                && bridge().has_pending_proposal.load(Ordering::SeqCst)
             {
-                if code == KeyCode::Char('y') || code == KeyCode::Char('Y') {
+                if (code == KeyCode::Char('y') || code == KeyCode::Char('Y'))
+                    && bridge()
+                        .has_pending_proposal
+                        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
                     send_cmd(WorkerCmd::ConfirmProposal);
                     return Some(RunEvent::Redraw);
                 }
-                if code == KeyCode::Char('n') || code == KeyCode::Char('N') {
+                if (code == KeyCode::Char('n') || code == KeyCode::Char('N'))
+                    && bridge()
+                        .has_pending_proposal
+                        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
                     send_cmd(WorkerCmd::RejectProposal);
                     return Some(RunEvent::Redraw);
                 }
