@@ -88,6 +88,23 @@ base_url = "http://127.0.0.1:8000/v1"
 | `Ctrl+R` | 从磁盘重新加载 `~/.ssh/config` |
 | `Ctrl+Q` | 退出 `sshship` |
 
+## 迁移到新电脑
+
+将以下三项复制到新电脑即可完成迁移：
+1. `~/.ssh/config`
+2. `~/.ssh/` 下的公私钥文件（如 `id_ed25519_*` 和 `*.pub`）
+3. `~/.config/sshship/config.toml`
+
+复制到新电脑后，执行以下命令修复 OpenSSH 权限要求：
+
+```bash
+chmod 700 ~/.ssh ~/.config/sshship
+chmod 600 ~/.ssh/config ~/.ssh/id_* ~/.config/sshship/config.toml
+chmod 644 ~/.ssh/*.pub
+```
+
+> **提示**：保存在 macOS 本地钥匙串（`sshship.ssh.password`）中的密码不会随文件迁移（除非开启了 iCloud 钥匙串同步）。已部署独立密钥的主机可直接使用；仅靠密码登录的主机在新电脑首次连接时会提示输入一次密码。
+
 ## 仓库结构
 
 - `crates/ssh-config-core`：无损 CST 解析与写回、块级编辑、Unified Diff、`ssh -G -F` 校验、备份与原子写回、macOS Keychain（`security-framework`）、独立 `ed25519` 引导与 Terminfo 同步。

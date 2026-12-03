@@ -88,6 +88,23 @@ base_url = "http://127.0.0.1:8000/v1"
 | `Ctrl+R` | Reload `~/.ssh/config` from disk |
 | `Ctrl+Q` | Quit `sshship` |
 
+## Migration to Another Mac
+
+Copy these three items to your new machine:
+1. `~/.ssh/config`
+2. Your private/public key pairs under `~/.ssh/` (e.g. `id_ed25519_*` and `*.pub`)
+3. `~/.config/sshship/config.toml`
+
+Then restore strict OpenSSH permissions on the new machine:
+
+```bash
+chmod 700 ~/.ssh ~/.config/sshship
+chmod 600 ~/.ssh/config ~/.ssh/id_* ~/.config/sshship/config.toml
+chmod 644 ~/.ssh/*.pub
+```
+
+> **Note**: Passwords stored in macOS Keychain (`sshship.ssh.password`) stay local unless synced via iCloud Keychain. Hosts already configured with dedicated keys work seamlessly; password-only hosts will simply prompt once on first connect.
+
 ## Architecture
 
 - `crates/ssh-config-core`: Lossless CST parser/writer, block-level edits, unified diff, `ssh -G -F` validator, safe atomic I/O, macOS Keychain (`security-framework`), `ed25519` bootstrap, and terminfo sync.
