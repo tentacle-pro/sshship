@@ -2379,7 +2379,16 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         .submit_behavior(SubmitBehavior::Submit)
                                                         .auto_focus(true)
                                                         .value(move || chat_draft.get())
+                                                        .on_focus(move || {
+                                                            bridge()
+                                                                .in_hosts_pane
+                                                                .store(false, Ordering::SeqCst);
+                                                            active_pane.set(ActivePane::Chat);
+                                                        })
                                                         .on_change(move |s: &str| {
+                                                            bridge()
+                                                                .in_hosts_pane
+                                                                .store(false, Ordering::SeqCst);
                                                             active_pane.set(ActivePane::Chat);
                                                             chat_draft.set(s.to_owned());
                                                         })
@@ -2751,19 +2760,6 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .px_1()
                                         .bg(move || theme().secondary)
                                         .text_color(move || theme().secondary_foreground)
-                                        .on_press(open_selected_bootstrap)
-                                        .child(
-                                            text(move || {
-                                                tr(lang.get(), "[Keychain/Key]", "[密钥/钥匙串]")
-                                            })
-                                            .whitespace_nowrap(),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .px_1()
-                                        .bg(move || theme().secondary)
-                                        .text_color(move || theme().secondary_foreground)
                                         .on_press(sync_terminfo_selected)
                                         .child(
                                             text(move || {
@@ -2805,18 +2801,18 @@ pub fn SshshipApp() -> impl IntoElement {
                 .child(
                     text(move || match (lang.get(), active_pane.get()) {
                         (Lang::Zh, ActivePane::Hosts) => {
-                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Ctrl+G 语法检查 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
+                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · n 新建 · e 编辑 · Tab 切对话"
                         }
                         (Lang::En, ActivePane::Hosts) => {
-                            "HOSTS · j/k select · / search · Enter ssh · Ctrl+G check config · n bootstrap · Tab chat · Ctrl+P API"
+                            "HOSTS · j/k select · / search · Enter ssh · n new · e edit · Tab chat"
                         }
                         (Lang::Zh, ActivePane::Search) => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         (Lang::En, ActivePane::Search) => "SEARCH · filter · Enter/Esc back to HOSTS",
                         (Lang::Zh, ActivePane::Chat) => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Esc 切主机 · Ctrl+G 语法检查 · Ctrl+B 接入主机 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Esc 切主机 · Ctrl+B 接入主机"
                         }
                         (Lang::En, ActivePane::Chat) => {
-                            "CHAT · Enter send · Shift+Enter newline · Esc HOSTS · Ctrl+G check config · Ctrl+B bootstrap · Ctrl+P API"
+                            "CHAT · Enter send · Shift+Enter newline · Esc HOSTS · Ctrl+B bootstrap"
                         }
                         (Lang::Zh, ActivePane::Settings) => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"
@@ -2839,7 +2835,14 @@ pub fn SshshipApp() -> impl IntoElement {
                         .gap_1()
                         .items_center()
                         .child(
-                            text("Ctrl+L").text_color(move || theme().muted_foreground),
+                            text(move || {
+                                tr(
+                                    lang.get(),
+                                    "Ctrl+G Check · Ctrl+P API · Ctrl+L",
+                                    "Ctrl+G 语法检查 · Ctrl+P API配置 · Ctrl+L",
+                                )
+                            })
+                            .text_color(move || theme().muted_foreground),
                         )
                         .child(
                             view()
