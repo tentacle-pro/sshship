@@ -7,7 +7,7 @@ mod worker;
 
 use std::io;
 use std::process::{Command, ExitCode};
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 use crossterm::{
@@ -28,8 +28,32 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use ssh_config_core::{ASKPASS_ACCOUNT_ENV, AuthStrategy, get_password, resolve_auth_strategy};
 
 use crate::cli::{CliAction, help_text, parse_cli};
-use crate::ui::{SshshipApp, bridge, init_bridge, push_host_log, reset_exit_flags, send_cmd};
+use crate::ui::{
+    SshshipApp, bridge, copy_to_system_clipboard, init_bridge, push_host_log, reset_exit_flags,
+    send_cmd,
+};
 use crate::worker::{WorkerCmd, spawn_worker};
+
+struct SystemClipboard;
+
+impl nsh_core::clipboard::ClipboardBackend for SystemClipboard {
+    fn text(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("pbpaste").output().ok()?;
+            if out.status.success() {
+                return String::from_utf8(out.stdout).ok();
+            }
+        }
+        None
+    }
+
+    fn set_text(&self, text: Option<String>) {
+        if let Some(t) = text {
+            copy_to_system_clipboard(&t);
+        }
+    }
+}
 
 fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
@@ -228,7 +252,9 @@ fn main() -> ExitCode {
             }
         };
 
-        let mut view = AppView::new(AppOptions::default());
+        let mut app_opts = AppOptions::default();
+        app_opts.clipboard = Some(Arc::new(SystemClipboard));
+        let mut view = AppView::new(app_opts);
         if let Err(e) = view.load(Root::of::<SshshipApp>()) {
             let _ = leave_terminal(&mut terminal);
             eprintln!("failed to load sshship UI: {e}");

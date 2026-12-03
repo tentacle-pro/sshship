@@ -7,6 +7,8 @@
 //! - In-TUI OpenAI-compatible provider settings panel (`Ctrl+P`) persisted to `~/.config/sshship/config.toml`
 //! - Context-aware dynamic footer bar
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -152,7 +154,7 @@ pub fn init_bridge(
             ChatEntry {
                 id: 2,
                 kind: ChatEntryKind::System,
-                text: "提示：Tab 或 Ctrl+W h/l 切换左右区域 · 左侧 / 搜索、j/k 选主机、Enter 直连 · Ctrl+P 配置模型 API".to_string(),
+                text: "提示：Tab 切换左右区域 · Esc 随时回到 HOSTS · 左侧 / 搜索、j/k 选主机、Enter 直连 · Ctrl+P 配置模型 API".to_string(),
             },
         ],
         next_entry_id: 3,
@@ -186,6 +188,24 @@ pub fn send_cmd(cmd: WorkerCmd) {
     if let Some(tx) = bridge().cmd_tx.lock().unwrap().as_ref() {
         let _ = tx.send(cmd);
     }
+}
+
+/// Write `text` directly to the macOS system clipboard (`pbcopy`) for copy-on-select.
+pub fn copy_to_system_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = text;
 }
 
 fn drain_events() -> Vec<WorkerEvent> {
@@ -1399,9 +1419,18 @@ pub fn SshshipApp() -> impl IntoElement {
                                     .flex_col()
                                     .gap_1()
                                     .child(
-                                        // Chat history with semantic styling & mouse text selection
+                                        // Chat history with semantic styling & copy-on-select
                                         scroll().flex_1().child(
-                                            view().flex_col().gap_1().selectable(true).child(each(
+                                            view()
+                                                .flex_col()
+                                                .gap_1()
+                                                .selectable(true)
+                                                .on_text_selection_change(|ev: &TextSelectionEvent| {
+                                                    if !ev.text.is_empty() {
+                                                        copy_to_system_clipboard(&ev.text);
+                                                    }
+                                                })
+                                                .child(each(
                                                 move || entries.get(),
                                                 |e| e.id,
                                                 move |item, _| {
@@ -1520,7 +1549,19 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 )
                                                 .child(
                                                     scroll().h(px(128.0)).child(
-                                                        view().flex_col().selectable(true).children(
+                                                        view()
+                                                            .flex_col()
+                                                            .selectable(true)
+                                                            .on_text_selection_change(
+                                                                |ev: &TextSelectionEvent| {
+                                                                    if !ev.text.is_empty() {
+                                                                        copy_to_system_clipboard(
+                                                                            &ev.text,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )
+                                                            .children(
                                                             diff_lines.into_iter().map(
                                                                 |(_, line)| {
                                                                     let is_add =
