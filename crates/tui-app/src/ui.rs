@@ -2813,10 +2813,10 @@ pub fn SshshipApp() -> impl IntoElement {
                         (Lang::Zh, ActivePane::Search) => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         (Lang::En, ActivePane::Search) => "SEARCH · filter · Enter/Esc back to HOSTS",
                         (Lang::Zh, ActivePane::Chat) => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+G 语法检查 · Ctrl+B 接入主机 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Esc 切主机 · Ctrl+G 语法检查 · Ctrl+B 接入主机 · Ctrl+P API配置"
                         }
                         (Lang::En, ActivePane::Chat) => {
-                            "CHAT · Enter send · Shift+Enter newline · Tab/Esc HOSTS · Ctrl+G check config · Ctrl+B bootstrap · Ctrl+P API"
+                            "CHAT · Enter send · Shift+Enter newline · Esc HOSTS · Ctrl+G check config · Ctrl+B bootstrap · Ctrl+P API"
                         }
                         (Lang::Zh, ActivePane::Settings) => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"
