@@ -2101,34 +2101,54 @@ pub fn SshshipApp() -> impl IntoElement {
                                         },
                                     ))
                                     .child(
-                                        // Codex / Antigravity CLI-style spacious input area (no background, no header bar)
+                                        // Clean transparent Codex / CLI-style input area:
+                                        // Putting top/bottom hairline borders directly on both the prefix and `input()`
+                                        // disables nsh-platform-tui's default raised/focus background band on `input()`,
+                                        // while `py(px(16.0))` adds a full terminal row of breathing room above & below.
                                         view()
                                             .flex_row()
-                                            .border_t_1()
-                                            .border_b_1()
-                                            .border_color(move || {
-                                                if active_pane.get() == ActivePane::Chat {
-                                                    theme().primary
-                                                } else {
-                                                    theme().border
-                                                }
-                                            })
-                                            .px_2()
-                                            .py_2()
+                                            .items_stretch()
+                                            .h(px(96.0))
                                             .child(
-                                                text("› ").text_color(move || {
-                                                    if active_pane.get() == ActivePane::Chat {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().muted_foreground
-                                                    }
-                                                }),
+                                                view()
+                                                    .border_t_1()
+                                                    .border_b_1()
+                                                    .border_color(move || {
+                                                        if active_pane.get() == ActivePane::Chat {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().border
+                                                        }
+                                                    })
+                                                    .pl(px(16.0))
+                                                    .pr(px(8.0))
+                                                    .py(px(16.0))
+                                                    .child(
+                                                        text("›").text_color(move || {
+                                                            if active_pane.get() == ActivePane::Chat
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().muted_foreground
+                                                            }
+                                                        }),
+                                                    ),
                                             )
                                             .child(
                                                 input()
                                                     .element_ref(&chat_ref)
                                                     .flex_1()
-                                                    .h(px(48.0))
+                                                    .border_t_1()
+                                                    .border_b_1()
+                                                    .border_color(move || {
+                                                        if active_pane.get() == ActivePane::Chat {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().border
+                                                        }
+                                                    })
+                                                    .pr(px(16.0))
+                                                    .py(px(16.0))
                                                     .multiline(true)
                                                     .submit_behavior(SubmitBehavior::Submit)
                                                     .auto_focus(true)
