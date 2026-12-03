@@ -117,3 +117,50 @@ pub fn validate_config_str(
     let _ = fs::remove_file(&tmp_path);
     result
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FullConfigCheck {
+    pub exists: bool,
+    pub host_count: usize,
+    pub syntax_ok: bool,
+    pub syntax_error: Option<String>,
+    pub warnings: Vec<crate::edit::AuditWarning>,
+    pub permission_warning: Option<String>,
+}
+
+/// Perform an `nginx -t`-style full config check on `config_path`:
+/// 1. Real OpenSSH syntax & directive parsing (`ssh -G -F <path> localhost`)
+/// 2. Full static audit (missing `IdentityFile`, `ProxyJump` cycles/missing hops, `Host *` precedence, `ForwardAgent`, etc.)
+/// 3. File permission check (`0600`)
+pub fn check_config_full(config_path: &Path) -> Result<FullConfigCheck, std::io::Error> {
+    if !config_path.exists() {
+        return Ok(FullConfigCheck {
+            exists: false,
+            host_count: 0,
+            syntax_ok: true,
+            syntax_error: None,
+            warnings: Vec::new(),
+            permission_warning: None,
+        });
+    }
+
+    let content = fs::read_to_string(config_path)?;
+    let doc = crate::cst::ConfigDocument::parse(&content);
+    let host_count = doc.list_hosts().len();
+    let warnings = doc.audit_warnings();
+    let permission_warning = crate::safe_io::check_permissions(config_path);
+
+    let (syntax_ok, syntax_error) = match inspect_effective_config(config_path, "localhost") {
+        Ok(_) => (true, None),
+        Err(e) => (false, Some(e.to_string())),
+    };
+
+    Ok(FullConfigCheck {
+        exists: true,
+        host_count,
+        syntax_ok,
+        syntax_error,
+        warnings,
+        permission_warning,
+    })
+}

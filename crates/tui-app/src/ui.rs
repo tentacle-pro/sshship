@@ -581,20 +581,8 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
-    let inspect_selected = move || {
-        if let Some(alias) = selected_alias.get() {
-            send_cmd(WorkerCmd::InspectHost(alias));
-        } else {
-            push_entry(
-                ChatEntryKind::System,
-                tr(
-                    lang.get(),
-                    "Select a host on the left first.",
-                    "请先在左侧选择一个 Host。",
-                )
-                .to_string(),
-            );
-        }
+    let check_full_config = move || {
+        send_cmd(WorkerCmd::CheckConfig);
     };
 
     let sync_terminfo_selected = move || {
@@ -757,7 +745,7 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+q", move |_| {
         bridge().exit_requested.store(true, Ordering::SeqCst);
     });
-    on_key("ctrl+g", move |_| inspect_selected());
+    on_key("ctrl+g", move |_| check_full_config());
     on_key("ctrl+y", move |_| confirm_proposal());
     on_key("ctrl+n", move |_| reject_proposal());
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
@@ -2457,18 +2445,18 @@ pub fn SshshipApp() -> impl IntoElement {
                 .child(
                     text(move || match (lang.get(), active_pane.get()) {
                         (Lang::Zh, ActivePane::Hosts) => {
-                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Ctrl+G 生效配置 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
+                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Ctrl+G 语法检查 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
                         }
                         (Lang::En, ActivePane::Hosts) => {
-                            "HOSTS · j/k select · / search · Enter ssh · Ctrl+G ssh -G · n bootstrap · Tab chat · Ctrl+P API"
+                            "HOSTS · j/k select · / search · Enter ssh · Ctrl+G check config · n bootstrap · Tab chat · Ctrl+P API"
                         }
                         (Lang::Zh, ActivePane::Search) => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         (Lang::En, ActivePane::Search) => "SEARCH · filter · Enter/Esc back to HOSTS",
                         (Lang::Zh, ActivePane::Chat) => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+G 生效配置 · Ctrl+B 接入主机 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+G 语法检查 · Ctrl+B 接入主机 · Ctrl+P API配置"
                         }
                         (Lang::En, ActivePane::Chat) => {
-                            "CHAT · Enter send · Shift+Enter newline · Tab/Esc HOSTS · Ctrl+G ssh -G · Ctrl+B bootstrap · Ctrl+P API"
+                            "CHAT · Enter send · Shift+Enter newline · Tab/Esc HOSTS · Ctrl+G check config · Ctrl+B bootstrap · Ctrl+P API"
                         }
                         (Lang::Zh, ActivePane::Settings) => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"

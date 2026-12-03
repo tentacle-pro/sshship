@@ -8,7 +8,7 @@ use std::thread;
 use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient};
 use ssh_config_core::{
     ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, audit_startup_permissions,
-    copy_public_key_with_askpass, delete_password, ensure_ed25519_key, inspect_effective_config,
+    check_config_full, copy_public_key_with_askpass, delete_password, ensure_ed25519_key,
     keychain_account, list_backups, restore_backup, set_password, sync_terminfo,
     write_config_safely,
 };
@@ -45,7 +45,7 @@ pub enum WorkerCmd {
     ConfirmProposal,
     RejectProposal,
     ReloadConfig,
-    InspectHost(String),
+    CheckConfig,
     RollbackLatest,
 }
 
@@ -297,24 +297,75 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     t("Reloaded SSH config from disk.", "已重新加载配置文件。").to_string(),
                 ));
             }
-            WorkerCmd::InspectHost(alias) => {
-                match inspect_effective_config(&opts.config_path, &alias) {
-                    Ok(eff) => {
-                        let msg = format!(
-                            "[ssh -G {alias}]\n  HostName: {}\n  User: {}\n  Port: {}\n  ProxyJump: {}\n  IdentityFile: {}\n  IdentitiesOnly: {}",
-                            eff.first("hostname").unwrap_or("-"),
-                            eff.first("user").unwrap_or("-"),
-                            eff.first("port").unwrap_or("22"),
-                            eff.first("proxyjump").unwrap_or("none"),
-                            eff.all("identityfile").join(", "),
-                            eff.first("identitiesonly").unwrap_or("no"),
+            WorkerCmd::CheckConfig => match check_config_full(&opts.config_path) {
+                Ok(report) => {
+                    if !report.exists {
+                        let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
+                            "{}: {}",
+                            t("Config file does not exist yet", "配置文件尚不存在"),
+                            opts.config_path.display()
+                        )));
+                        continue;
+                    }
+                    let mut lines = Vec::new();
+                    if report.syntax_ok {
+                        let header = match current_lang() {
+                            Lang::Zh => format!(
+                                "✓ 全量语法检查通过 ({}, {} 个 Host 块)",
+                                opts.config_path.display(),
+                                report.host_count
+                            ),
+                            Lang::En => format!(
+                                "✓ Full syntax check passed ({}, {} Host blocks)",
+                                opts.config_path.display(),
+                                report.host_count
+                            ),
+                        };
+                        lines.push(header);
+                    } else {
+                        let err_msg = report.syntax_error.as_deref().unwrap_or("unknown error");
+                        let header = match current_lang() {
+                            Lang::Zh => format!(
+                                "✕ 全量语法检查失败 ({}):\n  {err_msg}",
+                                opts.config_path.display()
+                            ),
+                            Lang::En => format!(
+                                "✕ Full syntax check failed ({}):\n  {err_msg}",
+                                opts.config_path.display()
+                            ),
+                        };
+                        lines.push(header);
+                    }
+
+                    if let Some(perm) = &report.permission_warning {
+                        lines.push(format!("  ! [PERMISSIONS] {perm}"));
+                    }
+                    for w in &report.warnings {
+                        lines.push(format!("  ! [{}] {}", w.code, w.message));
+                    }
+
+                    if report.syntax_ok && report.warnings.is_empty() && report.permission_warning.is_none() {
+                        lines.push(
+                            t(
+                                "  No audit warnings or permission issues found.",
+                                "  未发现配置审计警告或权限问题。",
+                            )
+                            .to_string(),
                         );
-                        let _ = evt_tx.send(WorkerEvent::SystemLog(msg));
                     }
-                    Err(e) => {
-                        let _ =
-                            evt_tx.send(WorkerEvent::Error(format!("ssh -G {alias} failed: {e}")));
+
+                    let summary = lines.join("\n");
+                    if report.syntax_ok {
+                        let _ = evt_tx.send(WorkerEvent::SystemLog(summary));
+                    } else {
+                        let _ = evt_tx.send(WorkerEvent::Error(summary));
                     }
+                }
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::Error(format!(
+                        "{}: {e}",
+                        t("Failed to run config check", "执行全量配置检查失败")
+                    )));
                 }
             }
             WorkerCmd::SendMessage(text) => {

@@ -24,7 +24,10 @@ pub use keychain::{
     KEYCHAIN_SERVICE, KeychainError, delete_password, get_password, keychain_account, set_password,
 };
 pub use safe_io::{SafeIoError, WriteReceipt, check_permissions, list_backups, restore_backup, write_config_safely};
-pub use validator::{EffectiveConfig, ValidationError, inspect_effective_config, validate_config_str};
+pub use validator::{
+    EffectiveConfig, FullConfigCheck, ValidationError, check_config_full,
+    inspect_effective_config, validate_config_str,
+};
 
 #[cfg(test)]
 mod tests {
@@ -416,5 +419,45 @@ Host node-b
             warnings.iter().any(|w| w.code == "PROXY_JUMP_CYCLE"),
             "expected PROXY_JUMP_CYCLE audit warning, got: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn check_config_full_validates_syntax_and_audits() {
+        let base = std::env::temp_dir().join(format!("sshship-fullcheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let valid_path = base.join("valid_config");
+        std::fs::write(&valid_path, "Host alpha\n  HostName 10.0.0.1\n  User ops\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let ok_report = check_config_full(&valid_path).unwrap();
+        assert!(ok_report.exists);
+        assert!(ok_report.syntax_ok);
+        assert_eq!(ok_report.host_count, 1);
+        assert!(ok_report.warnings.is_empty());
+        assert!(ok_report.permission_warning.is_none());
+
+        let bad_path = base.join("bad_config");
+        std::fs::write(
+            &bad_path,
+            "Host broken\n  NotARealSshOption true\n  ProxyJump deleted-gw\n",
+        )
+        .unwrap();
+        let bad_report = check_config_full(&bad_path).unwrap();
+        assert!(bad_report.exists);
+        assert!(!bad_report.syntax_ok);
+        assert!(bad_report.syntax_error.is_some());
+        assert!(
+            bad_report
+                .warnings
+                .iter()
+                .any(|w| w.code == "MISSING_PROXY_JUMP_HOST")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
