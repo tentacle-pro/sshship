@@ -77,15 +77,22 @@ pub enum BootstrapError {
 }
 
 /// Resolve the authentication strategy for `alias` using the 3-tier priority chain:
-/// PrivateKey -> macOS Keychain -> InteractivePrompt.
+/// Explicit PrivateKey -> macOS Keychain -> InteractivePrompt.
+///
+/// Important: Tier 1 only checks `IdentityFile` entries explicitly configured in `config_path`
+/// (ignoring OpenSSH's implicit `~/.ssh/id_*` defaults such as a GitHub key), so password-only
+/// hosts stored in macOS Keychain are never misclassified as key-authenticated.
 pub fn resolve_auth_strategy(
     config_path: &Path,
     alias: &str,
 ) -> Result<AuthStrategy, BootstrapError> {
     let eff = inspect_effective_config(config_path, alias)?;
 
-    // Tier 1: Check effective IdentityFile paths on disk
-    for raw_key in eff.all("identityfile") {
+    // Tier 1: Check only explicitly configured IdentityFile paths in config_path
+    let explicit_keys = fs::read_to_string(config_path)
+        .map(|raw| crate::cst::ConfigDocument::parse(&raw).explicit_identity_files(alias))
+        .unwrap_or_default();
+    for raw_key in &explicit_keys {
         let expanded = expand_tilde(raw_key);
         if expanded.is_file() {
             return Ok(AuthStrategy::PrivateKey { key_path: expanded });
@@ -370,7 +377,9 @@ pub fn copy_public_key_with_askpass(
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
         .arg("-o")
-        .arg("ConnectTimeout=10");
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("NumberOfPasswordPrompts=1");
 
     if let Some(pj) = proxy_jump
         && !pj.trim().is_empty()
@@ -379,6 +388,7 @@ pub fn copy_public_key_with_askpass(
     }
 
     cmd.arg(format!("{}@{}", user.trim(), hostname.trim()))
+        .stdin(Stdio::null())
         .env("SSH_ASKPASS", askpass_exe)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env(ASKPASS_ACCOUNT_ENV, keychain_acc)
@@ -429,6 +439,24 @@ pub fn sync_terminfo(
         .arg("ConnectTimeout=10")
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("NumberOfPasswordPrompts=1");
+
+    match &strategy {
+        AuthStrategy::KeychainPassword { account } => {
+            ssh_cmd
+                .env("SSH_ASKPASS", askpass_exe)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env(ASKPASS_ACCOUNT_ENV, account)
+                .env("DISPLAY", ":0");
+        }
+        AuthStrategy::PrivateKey { .. } | AuthStrategy::InteractivePrompt => {
+            // Never allow background `ssh` to open `/dev/tty` and corrupt the active TUI screen.
+            ssh_cmd.arg("-o").arg("BatchMode=yes");
+        }
+    }
+
+    ssh_cmd
         .arg(alias)
         .arg("--")
         .arg("tic")
@@ -437,14 +465,6 @@ pub fn sync_terminfo(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    if let AuthStrategy::KeychainPassword { account } = &strategy {
-        ssh_cmd
-            .env("SSH_ASKPASS", askpass_exe)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env(ASKPASS_ACCOUNT_ENV, account)
-            .env("DISPLAY", ":0");
-    }
 
     let mut child = ssh_cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {

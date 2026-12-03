@@ -208,6 +208,28 @@ impl ConfigDocument {
 
         meta
     }
+
+    /// Collect all `IdentityFile` values explicitly configured in `~/.ssh/config` for `alias`
+    /// (excluding OpenSSH's implicit default `~/.ssh/id_*` fallback paths).
+    pub fn explicit_identity_files(&self, alias: &str) -> Vec<String> {
+        let mut files = Vec::new();
+        for block in &self.blocks {
+            if let Block::Host(h) = block
+                && host_matches_patterns(alias, &h.patterns)
+            {
+                for val in h.all_directive_values("IdentityFile") {
+                    let cleaned = val.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if !cleaned.is_empty()
+                        && !cleaned.eq_ignore_ascii_case("none")
+                        && !files.contains(&cleaned)
+                    {
+                        files.push(cleaned);
+                    }
+                }
+            }
+        }
+        files
+    }
 }
 
 /// Parse an OpenSSH jump destination: `[ssh://][user@]host[:port]` (supports IPv6 `[::1]:2222`).

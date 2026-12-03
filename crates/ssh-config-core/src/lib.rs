@@ -485,4 +485,27 @@ Host node-b
         assert!(cleared.list_hosts()[0].note.is_none());
         assert!(!cleared.to_config_string().contains("sshship:note"));
     }
+
+    #[test]
+    fn explicit_identity_files_ignores_hosts_without_identity_file() {
+        let cfg = "\
+Host bwh01
+  HostName 104.243.19.22
+  User root
+  Port 22022
+
+Host key-host
+  HostName 10.0.0.5
+  IdentityFile ~/.config/sshship/keys/id_key_host
+";
+        let doc = ConfigDocument::parse(cfg);
+        assert!(
+            doc.explicit_identity_files("bwh01").is_empty(),
+            "password-only host must not inherit implicit default ~/.ssh/id_* keys"
+        );
+        assert_eq!(
+            doc.explicit_identity_files("key-host"),
+            vec!["~/.config/sshship/keys/id_key_host"]
+        );
+    }
 }
