@@ -24,7 +24,7 @@ use ssh_config_core::{ConfigDocument, HostSummary};
 
 use crate::config::ProviderProfile;
 use crate::i18n::{Lang, set_current_lang, tr};
-use crate::worker::{BootstrapRequest, WorkerCmd, WorkerEvent};
+use crate::worker::{BootstrapRequest, HostAuthInfo, WorkerCmd, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePane {
@@ -322,6 +322,8 @@ pub fn SshshipApp() -> impl IntoElement {
     let boot_setup_key = signal(true);
     let boot_sync_terminfo = signal(true);
     let boot_error = signal(Option::<String>::None);
+    let host_auth_info = signal(Option::<HostAuthInfo>::None);
+    let last_queried_auth_alias = signal(Option::<String>::None);
 
     let search_ref = element_ref();
     let chat_ref = element_ref();
@@ -387,15 +389,56 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
-    let toggle_bootstrap = move || {
+    let open_new_bootstrap = move || {
         boot_error.set(None);
         if active_pane.get() == ActivePane::Bootstrap {
             focus_chat();
         } else {
+            boot_alias.set(String::new());
+            boot_hostname.set(String::new());
+            boot_port.set("22".to_string());
+            boot_user.set(String::new());
+            boot_proxy.set(String::new());
+            boot_note.set(String::new());
+            boot_password.set(String::new());
+            boot_setup_key.set(true);
             chat_ref.blur();
             search_ref.blur();
             bridge().in_hosts_pane.store(false, Ordering::SeqCst);
             active_pane.set(ActivePane::Bootstrap);
+        }
+    };
+
+    let open_selected_bootstrap = move || {
+        boot_error.set(None);
+        if active_pane.get() == ActivePane::Bootstrap {
+            focus_chat();
+            return;
+        }
+        if let Some(alias) = selected_alias.get()
+            && let Some(h) = hosts.get().into_iter().find(|h| h.alias == alias && !h.is_wildcard)
+        {
+            boot_alias.set(h.alias);
+            boot_hostname.set(h.hostname.unwrap_or_default());
+            boot_port.set(h.port.unwrap_or_else(|| "22".to_string()));
+            boot_user.set(h.user.unwrap_or_default());
+            boot_proxy.set(h.proxy_jump.unwrap_or_default());
+            boot_note.set(h.note.unwrap_or_default());
+            boot_password.set(String::new());
+            chat_ref.blur();
+            search_ref.blur();
+            bridge().in_hosts_pane.store(false, Ordering::SeqCst);
+            active_pane.set(ActivePane::Bootstrap);
+        } else {
+            open_new_bootstrap();
+        }
+    };
+
+    let toggle_bootstrap = move || {
+        if active_pane.get() == ActivePane::Hosts {
+            open_selected_bootstrap();
+        } else {
+            open_new_bootstrap();
         }
     };
 
@@ -450,6 +493,7 @@ pub fn SshshipApp() -> impl IntoElement {
                         }
                         hosts.set(list);
                         raw_config.set(raw_content);
+                        last_queried_auth_alias.set(None);
                         if let Some(pw) = perm_warning {
                             push_entry(
                                 ChatEntryKind::Error,
@@ -473,6 +517,9 @@ pub fn SshshipApp() -> impl IntoElement {
                         chat_ref.blur();
                         search_ref.blur();
                         active_pane.set(ActivePane::Bootstrap);
+                    }
+                    WorkerEvent::HostAuthStatus(info) => {
+                        host_auth_info.set(Some(info));
                     }
                     WorkerEvent::AssistantReply(reply) => {
                         push_entry(ChatEntryKind::Assistant, reply);
@@ -508,6 +555,7 @@ pub fn SshshipApp() -> impl IntoElement {
                             .store(false, Ordering::SeqCst);
                         hosts.set(list);
                         raw_config.set(raw_content);
+                        last_queried_auth_alias.set(None);
                         push_entry(ChatEntryKind::Success, backup_note);
                     }
                     WorkerEvent::Error(err) => {
@@ -519,6 +567,24 @@ pub fn SshshipApp() -> impl IntoElement {
                         push_entry(ChatEntryKind::Error, err);
                     }
                 }
+            }
+            if let Some(alias) = selected_alias.get() {
+                if last_queried_auth_alias.get().as_deref() != Some(alias.as_str()) {
+                    last_queried_auth_alias.set(Some(alias.clone()));
+                    let is_wc = hosts
+                        .get()
+                        .iter()
+                        .find(|h| h.alias == alias)
+                        .is_some_and(|h| h.is_wildcard);
+                    if is_wc {
+                        host_auth_info.set(None);
+                    } else {
+                        send_cmd(WorkerCmd::QueryHostAuth(alias));
+                    }
+                }
+            } else if last_queried_auth_alias.get().is_some() {
+                last_queried_auth_alias.set(None);
+                host_auth_info.set(None);
             }
             timer(Duration::from_millis(60)).await;
         }
@@ -799,7 +865,12 @@ pub fn SshshipApp() -> impl IntoElement {
     });
     on_key("n", move |_| {
         if active_pane.get() == ActivePane::Hosts {
-            toggle_bootstrap();
+            open_new_bootstrap();
+        }
+    });
+    on_key("e", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            open_selected_bootstrap();
         }
     });
     on_key("enter", move |_| {
@@ -2344,6 +2415,82 @@ pub fn SshshipApp() -> impl IntoElement {
                             ),
                         )
                         .child(
+                            // Auth & Keychain Status section
+                            view()
+                                .flex_col()
+                                .border_t_1()
+                                .border_color(move || theme().border)
+                                .pt_1()
+                                .child(dynamic(move || {
+                                    let Some(alias) = selected_alias.get() else {
+                                        return view().flex_col();
+                                    };
+                                    let cur_lang = lang.get();
+                                    let Some(info) = host_auth_info.get().filter(|i| i.alias == alias)
+                                    else {
+                                        return view().flex_col().child(
+                                            text(tr(
+                                                cur_lang,
+                                                "AUTH · Checking Keychain...",
+                                                "认证状态 · 检查中...",
+                                            ))
+                                            .whitespace_nowrap()
+                                            .text_color(move || theme().muted_foreground),
+                                        );
+                                    };
+
+                                    let mut rows: Vec<(String, u8)> = Vec::new();
+                                    if info.has_keychain_password {
+                                        let acc = info.keychain_account.as_deref().unwrap_or("");
+                                        let line = match cur_lang {
+                                            Lang::Zh => format!("🔑 钥匙串密码: 已保存 ({acc})"),
+                                            Lang::En => format!("🔑 Keychain: Saved ({acc})"),
+                                        };
+                                        rows.push((line, 1));
+                                    } else {
+                                        let line = tr(
+                                            cur_lang,
+                                            "🔑 Keychain: Not saved",
+                                            "🔑 钥匙串密码: 未保存",
+                                        )
+                                        .to_string();
+                                        rows.push((line, 0));
+                                    }
+
+                                    if let Some(key_path) = &info.explicit_key {
+                                        if info.explicit_key_exists {
+                                            let line = match cur_lang {
+                                                Lang::Zh => format!("🔐 显式私钥: {key_path}"),
+                                                Lang::En => format!("🔐 Explicit key: {key_path}"),
+                                            };
+                                            rows.push((line, 1));
+                                        } else {
+                                            let line = match cur_lang {
+                                                Lang::Zh => format!(
+                                                    "✕ 显式私钥缺失: {key_path} (未找到文件)"
+                                                ),
+                                                Lang::En => format!(
+                                                    "✕ Missing key: {key_path} (not on disk)"
+                                                ),
+                                            };
+                                            rows.push((line, 2));
+                                        }
+                                    }
+
+                                    view().flex_col().children(rows.into_iter().map(
+                                        |(line, tone)| {
+                                            text(line).whitespace_nowrap().text_color(
+                                                move || match tone {
+                                                    2 => theme().destructive,
+                                                    1 => theme().primary,
+                                                    _ => theme().muted_foreground,
+                                                },
+                                            )
+                                        },
+                                    ))
+                                })),
+                        )
+                        .child(
                             // Jump Path & Cycle Inspector panel below config preview
                             view()
                                 .flex_col()
@@ -2508,6 +2655,19 @@ pub fn SshshipApp() -> impl IntoElement {
                                 .pt_1()
                                 .flex_row()
                                 .gap_1()
+                                .child(
+                                    view()
+                                        .px_1()
+                                        .bg(move || theme().secondary)
+                                        .text_color(move || theme().secondary_foreground)
+                                        .on_press(open_selected_bootstrap)
+                                        .child(
+                                            text(move || {
+                                                tr(lang.get(), "[Keychain/Key]", "[密钥/钥匙串]")
+                                            })
+                                            .whitespace_nowrap(),
+                                        ),
+                                )
                                 .child(
                                     view()
                                         .px_1()

@@ -9,8 +9,8 @@ use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal,
 use ssh_config_core::{
     ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, audit_startup_permissions,
     check_config_full, copy_public_key_with_askpass, delete_password, ensure_ed25519_key,
-    keychain_account, list_backups, restore_backup, set_password, sync_terminfo,
-    write_config_safely,
+    expand_tilde, get_password, inspect_effective_config, keychain_account, list_backups,
+    restore_backup, set_password, sync_terminfo, write_config_safely,
 };
 
 use crate::cli::CliOptions;
@@ -31,6 +31,15 @@ pub struct BootstrapRequest {
     pub sync_terminfo: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAuthInfo {
+    pub alias: String,
+    pub keychain_account: Option<String>,
+    pub has_keychain_password: bool,
+    pub explicit_key: Option<String>,
+    pub explicit_key_exists: bool,
+}
+
 #[derive(Debug)]
 pub enum WorkerCmd {
     SwitchProvider(usize),
@@ -47,6 +56,7 @@ pub enum WorkerCmd {
     RejectProposal,
     ReloadConfig,
     CheckConfig,
+    QueryHostAuth(String),
     RollbackLatest,
 }
 
@@ -74,6 +84,7 @@ pub enum WorkerEvent {
         perm_warning: Option<String>,
     },
     BootstrapOpened(BootstrapPrefill),
+    HostAuthStatus(HostAuthInfo),
     AssistantReply(String),
     ToolLog(String),
     SystemLog(String),
@@ -486,6 +497,36 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     )
                     .to_string(),
                 ));
+            }
+            WorkerCmd::QueryHostAuth(alias) => {
+                let raw = read_config_or_empty(&opts.config_path);
+                let doc = ConfigDocument::parse(&raw);
+                let explicit_keys = doc.explicit_identity_files(&alias);
+                let explicit_key = explicit_keys.first().cloned();
+                let explicit_key_exists = explicit_keys
+                    .iter()
+                    .any(|k| expand_tilde(k).is_file());
+
+                let (keychain_acc, has_keychain_password) =
+                    if let Ok(eff) = inspect_effective_config(&opts.config_path, &alias)
+                        && let (Some(user), Some(hostname)) =
+                            (eff.first("user"), eff.first("hostname"))
+                    {
+                        let port = eff.first("port").unwrap_or("22");
+                        let acc = keychain_account(user, hostname, port);
+                        let has_pw = get_password(&acc).ok().flatten().is_some();
+                        (Some(acc), has_pw)
+                    } else {
+                        (None, false)
+                    };
+
+                let _ = evt_tx.send(WorkerEvent::HostAuthStatus(HostAuthInfo {
+                    alias,
+                    keychain_account: keychain_acc,
+                    has_keychain_password,
+                    explicit_key,
+                    explicit_key_exists,
+                }));
             }
             WorkerCmd::RollbackLatest => match list_backups(&opts.backup_dir) {
                 Ok(backups) if !backups.is_empty() => {
