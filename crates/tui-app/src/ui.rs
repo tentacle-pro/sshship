@@ -2447,6 +2447,18 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 },
                                             )),
                                     )
+                                    .child(
+                                        view().px(px(16.0)).child(
+                                            text(move || {
+                                                tr(
+                                                    lang.get(),
+                                                    "🔒 Never enter any password here — the AI assistant will guide you to the encrypted form.",
+                                                    "🔒 不要在这里输入任何密码，AI助手会引导你填写加密表单。",
+                                                )
+                                            })
+                                            .text_color(move || theme().muted_foreground),
+                                        ),
+                                    )
                             },
                         )),
                 )
