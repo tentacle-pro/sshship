@@ -992,76 +992,112 @@ pub fn SshshipApp() -> impl IntoElement {
                                     |h| format!("{}:{}", h.alias, h.line_number),
                                     move |item, _| {
                                         let alias_click = item.get().alias.clone();
-                                        let alias_bg = item.get().alias.clone();
+                                        let alias_bg1 = item.get().alias.clone();
+                                        let alias_bg2 = item.get().alias.clone();
+                                        let alias_bg3 = item.get().alias.clone();
                                         let alias_fg = item.get().alias.clone();
                                         let alias_sub = item.get().alias.clone();
                                         let alias_note = item.get().alias.clone();
+                                        // Paint selection `.bg(...)` on each 1-row child instead of the 3-row parent,
+                                        // because nsh-platform-tui skips bandless fills on views >= CONTAINER_ROWS (3).
                                         view()
                                             .flex_col()
-                                            .px_1()
-                                            .bg(move || {
-                                                if selected_alias.get().as_deref()
-                                                    == Some(alias_bg.as_str())
-                                                {
-                                                    theme().primary
-                                                } else {
-                                                    theme().background
-                                                }
-                                            })
-                                            .text_color(move || {
-                                                if selected_alias.get().as_deref()
-                                                    == Some(alias_fg.as_str())
-                                                {
-                                                    theme().primary_foreground
-                                                } else {
-                                                    theme().foreground
-                                                }
-                                            })
                                             .on_press(move || {
                                                 selected_alias.set(Some(alias_click.clone()));
                                                 focus_hosts();
                                             })
                                             .child(
-                                                text(move || {
-                                                    let h = item.get();
-                                                    if h.is_wildcard {
-                                                        format!("* {}", h.alias)
-                                                    } else {
-                                                        h.alias
-                                                    }
-                                                })
-                                                .whitespace_nowrap(),
+                                                view()
+                                                    .px_1()
+                                                    .bg(move || {
+                                                        if selected_alias.get().as_deref()
+                                                            == Some(alias_bg1.as_str())
+                                                        {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().background
+                                                        }
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            let h = item.get();
+                                                            if h.is_wildcard {
+                                                                format!("* {}", h.alias)
+                                                            } else {
+                                                                h.alias
+                                                            }
+                                                        })
+                                                        .whitespace_nowrap()
+                                                        .text_color(move || {
+                                                            if selected_alias.get().as_deref()
+                                                                == Some(alias_fg.as_str())
+                                                            {
+                                                                theme().primary_foreground
+                                                            } else {
+                                                                theme().foreground
+                                                            }
+                                                        }),
+                                                    ),
                                             )
                                             .child(
-                                                text(move || format_host_subtitle(&item.get()))
-                                                    .whitespace_nowrap()
-                                                    .text_color(move || {
+                                                view()
+                                                    .px_1()
+                                                    .bg(move || {
                                                         if selected_alias.get().as_deref()
-                                                            == Some(alias_sub.as_str())
+                                                            == Some(alias_bg2.as_str())
                                                         {
-                                                            theme().primary_foreground
+                                                            theme().primary
                                                         } else {
-                                                            theme().muted_foreground
+                                                            theme().background
                                                         }
-                                                    }),
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            format_host_subtitle(&item.get())
+                                                        })
+                                                        .whitespace_nowrap()
+                                                        .text_color(move || {
+                                                            if selected_alias.get().as_deref()
+                                                                == Some(alias_sub.as_str())
+                                                            {
+                                                                theme().primary_foreground
+                                                            } else {
+                                                                theme().muted_foreground
+                                                            }
+                                                        }),
+                                                    ),
                                             )
                                             .child(when(
                                                 move || item.get().note.is_some(),
                                                 move || {
+                                                    let alias_bg3 = alias_bg3.clone();
                                                     let alias_note = alias_note.clone();
-                                                    text(move || {
-                                                        item.get().note.unwrap_or_default()
-                                                    })
-                                                    .whitespace_nowrap()
-                                                    .text_color(move || {
-                                                        if selected_alias.get().as_deref()
-                                                            == Some(alias_note.as_str())
-                                                        {
-                                                            theme().primary_foreground
-                                                        } else {
-                                                            theme().muted_foreground
-                                                        }
-                                                    })
+                                                    view()
+                                                        .px_1()
+                                                        .bg(move || {
+                                                            if selected_alias.get().as_deref()
+                                                                == Some(alias_bg3.as_str())
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().background
+                                                            }
+                                                        })
+                                                        .child(
+                                                            text(move || {
+                                                                item.get().note.unwrap_or_default()
+                                                            })
+                                                            .whitespace_nowrap()
+                                                            .text_color(move || {
+                                                                if selected_alias.get().as_deref()
+                                                                    == Some(alias_note.as_str())
+                                                                {
+                                                                    theme().primary_foreground
+                                                                } else {
+                                                                    theme().muted_foreground
+                                                                }
+                                                            }),
+                                                        )
                                                 },
                                             ))
                                     },
