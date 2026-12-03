@@ -1,0 +1,246 @@
+//! `sshship` binary entrypoint: owns terminal setup, NSH TUI loop, and TTY handoff to `ssh`.
+
+mod cli;
+mod config;
+mod ui;
+mod worker;
+
+use std::io;
+use std::process::{Command, ExitCode};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use crossterm::{
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton as CtMouseButton,
+        MouseEventKind,
+    },
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use nsh_platform_tui::{
+    AppOptions, AppView, Input, Modifiers, MouseButton, MouseInput, MouseKind, Root, RunEvent,
+    run_app,
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+
+use crate::cli::{CliAction, help_text, parse_cli};
+use crate::ui::{SshshipApp, bridge, init_bridge, push_host_log, reset_exit_flags};
+use crate::worker::spawn_worker;
+
+fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    Terminal::new(CrosstermBackend::new(stdout))
+}
+
+fn leave_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )?;
+    terminal.show_cursor()?;
+    Ok(())
+}
+
+fn to_modifiers(m: KeyModifiers) -> Modifiers {
+    Modifiers {
+        ctrl: m.contains(KeyModifiers::CONTROL),
+        alt: m.contains(KeyModifiers::ALT),
+        shift: m.contains(KeyModifiers::SHIFT),
+        cmd: m.contains(KeyModifiers::SUPER),
+        alt_graph: false,
+    }
+}
+
+fn key_name(code: KeyCode) -> Option<String> {
+    Some(match code {
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "Enter".to_string(),
+        KeyCode::Esc => "Escape".to_string(),
+        KeyCode::Backspace => "Backspace".to_string(),
+        KeyCode::Delete => "Delete".to_string(),
+        KeyCode::Tab | KeyCode::BackTab => "Tab".to_string(),
+        KeyCode::Left => "ArrowLeft".to_string(),
+        KeyCode::Right => "ArrowRight".to_string(),
+        KeyCode::Up => "ArrowUp".to_string(),
+        KeyCode::Down => "ArrowDown".to_string(),
+        KeyCode::Home => "Home".to_string(),
+        KeyCode::End => "End".to_string(),
+        KeyCode::PageUp => "PageUp".to_string(),
+        KeyCode::PageDown => "PageDown".to_string(),
+        KeyCode::F(n) => format!("F{n}"),
+        _ => return None,
+    })
+}
+
+fn translate_event(ev: Event) -> Option<RunEvent> {
+    match ev {
+        Event::Resize(_, _) => Some(RunEvent::Redraw),
+        Event::FocusGained => Some(RunEvent::Input(Input::Focus(true))),
+        Event::FocusLost => Some(RunEvent::Input(Input::Focus(false))),
+        Event::Paste(text) => Some(RunEvent::Input(Input::Paste(text))),
+        Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind,
+            ..
+        }) => {
+            if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+                return Some(RunEvent::Exit);
+            }
+            let key = key_name(code)?;
+            let mut mods = to_modifiers(modifiers);
+            if code == KeyCode::BackTab {
+                mods.shift = true;
+            }
+            match kind {
+                KeyEventKind::Press => Some(RunEvent::Input(Input::Key {
+                    key,
+                    modifiers: mods,
+                    release: false,
+                })),
+                KeyEventKind::Repeat => Some(RunEvent::Input(Input::KeyRepeat {
+                    key,
+                    modifiers: mods,
+                })),
+                KeyEventKind::Release => Some(RunEvent::Input(Input::Key {
+                    key,
+                    modifiers: mods,
+                    release: true,
+                })),
+            }
+        }
+        Event::Mouse(m) => {
+            let map_btn = |b: CtMouseButton| match b {
+                CtMouseButton::Left => MouseButton::Left,
+                CtMouseButton::Right => MouseButton::Right,
+                CtMouseButton::Middle => MouseButton::Middle,
+            };
+            let kind = match m.kind {
+                MouseEventKind::Down(b) => MouseKind::Down(map_btn(b)),
+                MouseEventKind::Up(b) => MouseKind::Up(map_btn(b)),
+                MouseEventKind::Moved | MouseEventKind::Drag(_) => MouseKind::Move,
+                MouseEventKind::ScrollUp => MouseKind::Wheel { x: 0, y: -1 },
+                MouseEventKind::ScrollDown => MouseKind::Wheel { x: 0, y: 1 },
+                MouseEventKind::ScrollLeft => MouseKind::Wheel { x: -1, y: 0 },
+                MouseEventKind::ScrollRight => MouseKind::Wheel { x: 1, y: 0 },
+            };
+            let mut mouse = MouseInput::default();
+            mouse.kind = kind;
+            mouse.column = m.column;
+            mouse.row = m.row;
+            mouse.modifiers = to_modifiers(m.modifiers);
+            Some(RunEvent::Input(Input::Mouse(mouse)))
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    env_logger::init();
+
+    let opts = match parse_cli() {
+        Ok(CliAction::PrintVersion) => {
+            println!("sshship {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::PrintHelp) => {
+            println!("{}", help_text());
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Run(o)) => o,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let provider_names: Vec<String> = opts.providers.iter().map(|p| p.name.clone()).collect();
+    let worker = spawn_worker(opts.clone());
+    init_bridge(
+        opts.config_path.display().to_string(),
+        opts.app_config_path.display().to_string(),
+        provider_names,
+        opts.active_provider_idx,
+        worker.tx,
+        worker.rx,
+    );
+
+    loop {
+        reset_exit_flags();
+        let mut terminal = match enter_terminal() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("failed to initialize terminal: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut view = AppView::new(AppOptions::default());
+        if let Err(e) = view.load(Root::of::<SshshipApp>()) {
+            let _ = leave_terminal(&mut terminal);
+            eprintln!("failed to load sshship UI: {e}");
+            return ExitCode::FAILURE;
+        }
+
+        let run_res = run_app(&mut terminal, &mut view, |timeout: Duration| {
+            if bridge().exit_requested.load(Ordering::SeqCst) {
+                return Ok(RunEvent::Exit);
+            }
+            if event::poll(timeout)? {
+                let ev = event::read()?;
+                if let Some(mapped) = translate_event(ev) {
+                    return Ok(mapped);
+                }
+            }
+            if bridge().exit_requested.load(Ordering::SeqCst) {
+                return Ok(RunEvent::Exit);
+            }
+            Ok(RunEvent::Idle)
+        });
+
+        let _ = leave_terminal(&mut terminal);
+        if let Err(e) = run_res {
+            eprintln!("sshship TUI error: {e}");
+            return ExitCode::FAILURE;
+        }
+
+        let pending = bridge().pending_ssh_alias.lock().unwrap().take();
+        match pending {
+            Some(alias) => {
+                println!("sshship: connecting to `{alias}` ...");
+                let status = Command::new("ssh")
+                    .arg("-F")
+                    .arg(&opts.config_path)
+                    .arg(&alias)
+                    .status();
+                let note = match status {
+                    Ok(s) if s.success() => format!("🔌 SSH 会话 `{alias}` 已正常断开。"),
+                    Ok(s) => format!(
+                        "⚠️ SSH 会话 `{alias}` 异常退出 (code: {:?})，可直接问 AI 排错。",
+                        s.code()
+                    ),
+                    Err(e) => format!("❌ 启动 ssh 失败: {e}"),
+                };
+                if opts.exit_on_disconnect {
+                    break;
+                }
+                push_host_log(note);
+                // Return to sshship TUI preserving AI conversation & host state
+            }
+            None => break,
+        }
+    }
+
+    ExitCode::SUCCESS
+}

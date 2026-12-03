@@ -1,22 +1,35 @@
 # Skill: security-hardening
 
-## Host Key Verification
-- **`StrictHostKeyChecking accept-new`** (recommended default for dynamic/ephemeral servers): automatically accepts new host keys on first connect, but **still refuses** changed keys (protects against MITM).
-- **`StrictHostKeyChecking ask`** (OpenSSH default): prompts interactively on unknown host keys.
-- **Avoid `StrictHostKeyChecking no`** and `UserKnownHostsFile /dev/null` except in disposable local lab VMs; always warn the user if requested.
-- `HashKnownHosts yes`: hashes hostnames in `~/.ssh/known_hosts` to reduce lateral-movement exposure if the file is leaked.
+## Host Key Verification & `HostKeyAlias`
+- **`StrictHostKeyChecking accept-new`** (recommended default): auto-accepts first-time keys, still blocks changed keys (MITM protection). Avoid `no` except on disposable local VMs.
+- **`HostKeyAlias <unique-name>`**: fixes `known_hosts` collisions when multiple containers/forwards share `127.0.0.1` or the same IP on different ports!
+- `HashKnownHosts yes`: hashes hostnames in `known_hosts` to hide topology if leaked.
+- `UpdateHostKeys yes` (default): smoothly tracks server host-key rotations.
+- `CheckHostIP no`: avoids false alarms on cloud elastic/rotating IPs.
+- `KnownHostsCommand`: dynamically fetch trusted host keys from AWS/Vault/CMDB.
 
 ## Agent Forwarding (`ForwardAgent`)
-- **Never** set `ForwardAgent yes` under `Host *`. Any root user on a compromised remote host can use your forwarded agent socket to authenticate as you elsewhere.
-- Prefer **`ProxyJump`** over `ForwardAgent yes` for bastion/jump hosts.
-- Only enable `ForwardAgent yes` on a specific, fully trusted host when strictly required.
+- **Never** set `ForwardAgent yes` in `Host *`. Prefer `ProxyJump` for jump hosts.
+- If forwarding is strictly required on a trusted host, OpenSSH also allows pointing to a **restricted agent socket path**: `ForwardAgent ~/.ssh/restricted-agent.sock`.
 
-## File Permissions (Critical)
-OpenSSH refuses to run (`Bad owner or permissions on ~/.ssh/config`) if `~/.ssh/config` is writable by group or others:
-- `~/.ssh/` directory: **`0700`**
-- `~/.ssh/config`: **`0600`**
-- Private key files (`~/.ssh/id_*`): **`0600`**
+## Legacy Device Quarantine (`+algo` Syntax)
+Never weaken global `Host *` crypto for one old switch/server. Isolate it in its own `Host` block using `+` (appends to secure defaults without dropping modern algorithms):
+```sshconfig
+Host legacy-switch-01
+  HostName 192.168.100.1
+  User admin
+  KexAlgorithms +diffie-hellman-group14-sha1
+  HostKeyAlgorithms +ssh-rsa
+  PubkeyAcceptedAlgorithms +ssh-rsa
+  WarnWeakCrypto no-pq-kex
+```
 
-## Safe Defaults
-- `Compression no` (default; avoids CRIME-like side channels and saves CPU on fast links).
-- `CheckHostIP no` is often helpful for cloud hosts whose IPs rotate while DNS stays stable.
+## Production Guardrail (`RefuseConnection`, OpenSSH 10.x)
+Block accidental logins to retired or high-risk production hosts (can combine with `Match !tagged` to require `ssh -P prod-confirm prod-db`):
+```sshconfig
+Match originalhost prod-db !tagged prod-confirm
+  RefuseConnection "Protected prod DB! Re-run with: ssh -P prod-confirm prod-db"
+```
+
+## Critical File Permissions
+- `~/.ssh/`: **`0700`** | `~/.ssh/config`: **`0600`** | private keys: **`0600`**.

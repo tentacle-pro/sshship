@@ -10,12 +10,12 @@ pub struct SkillEntry {
 pub const SKILLS: &[SkillEntry] = &[
     SkillEntry {
         name: "precedence-and-matching",
-        summary: "OpenSSH first-match-wins 优先匹配规则、Host 通配符、! 取反、Host * 放底部、Match 块与 %h/%n/%p/%r 占位符",
+        summary: "first-match-wins 优先匹配、Host ! 纯取反陷阱、Tag + Match 条件引擎（localnetwork/exec/sessiontype）与 Token/${ENV}",
         content: include_str!("../../../skills/precedence-and-matching.md"),
     },
     SkillEntry {
         name: "auth-and-keys",
-        summary: "IdentityFile、IdentitiesOnly yes、AddKeysToAgent、Git 多账号私钥隔离",
+        summary: "IdentityFile（含 .pub 指向）、IdentitiesOnly yes、IdentityAgent（1Password/多 Agent 隔离）、AddKeysToAgent 超时与 GSSAPIAuthentication no",
         content: include_str!("../../../skills/auth-and-keys.md"),
     },
     SkillEntry {
@@ -25,12 +25,12 @@ pub const SKILLS: &[SkillEntry] = &[
     },
     SkillEntry {
         name: "port-forwarding",
-        summary: "LocalForward、RemoteForward、DynamicForward 端口转发及多值累加规则",
+        summary: "Local/Remote/Dynamic 转发、Unix Socket（docker.sock）、反向 SOCKS5 + PermitRemoteOpen 与纯隧道后台模式",
         content: include_str!("../../../skills/port-forwarding.md"),
     },
     SkillEntry {
         name: "connection-multiplexing",
-        summary: "ControlMaster/ControlPath/ControlPersist 连接复用、ServerAliveInterval 保活与 macOS 104 字节路径限制",
+        summary: "ControlMaster/ControlPath %C 复用、ServerAliveInterval 保活、AddressFamily inet 与 ChannelTimeout",
         content: include_str!("../../../skills/connection-multiplexing.md"),
     },
     SkillEntry {
@@ -40,13 +40,18 @@ pub const SKILLS: &[SkillEntry] = &[
     },
     SkillEntry {
         name: "security-hardening",
-        summary: "StrictHostKeyChecking accept-new、ForwardAgent 风险边界、0600 权限要求",
+        summary: "StrictHostKeyChecking accept-new、HostKeyAlias 防冲突、老旧设备 +algo 隔离舱、RefuseConnection 防手抖护栏与 0600 权限",
         content: include_str!("../../../skills/security-hardening.md"),
     },
     SkillEntry {
         name: "macos-and-quirks",
         summary: "macOS UseKeychain 与 IgnoreUnknown 跨平台兼容、Ghostty TERM=xterm-256color 兼容技巧",
         content: include_str!("../../../skills/macos-and-quirks.md"),
+    },
+    SkillEntry {
+        name: "session-and-automation",
+        summary: "Match sessiontype shell + tmux 自动恢复（不破坏 scp/rsync）、~C 热插拔转发、LocalCommand 钩子与 BatchMode",
+        content: include_str!("../../../skills/session-and-automation.md"),
     },
 ];
 

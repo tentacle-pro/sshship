@@ -1,30 +1,33 @@
 # Skill: connection-multiplexing
 
 ## Keepalive (Prevent Idle Disconnects & Dead Hangs)
-Recommended for almost all remote hosts or inside `Host *` at the bottom:
+Recommended in `Host *` at the bottom of `~/.ssh/config`:
 ```sshconfig
 Host *
-  ServerAliveInterval 60
+  ServerAliveInterval 30
   ServerAliveCountMax 3
   TCPKeepAlive yes
+  ConnectTimeout 10
 ```
-- `ServerAliveInterval 60`: send an encrypted keepalive packet every 60s when idle.
-- `ServerAliveCountMax 3`: disconnect cleanly after 3 missed responses (~3 minutes) instead of hanging forever.
-- `ConnectTimeout 10`: fail fast (in seconds) if TCP handshake stalls.
+- `ServerAliveInterval 30` + `ServerAliveCountMax 3`: encrypted SSH-layer heartbeat; cleanly disconnects after ~90s of dead link instead of hanging forever.
+- `ConnectionAttempts 3`: retry once/sec on transient failures (helpful for scripts or rebooting cloud VMs).
 
-## SSH Connection Multiplexing (`ControlMaster`)
-Reuse one authenticated TCP/SSH session across multiple `ssh`, `scp`, `sftp`, `rsync`, or `git` commands for instant subsequent connections:
+## Connection Multiplexing (`ControlMaster`)
+Reuse one authenticated SSH connection across `ssh`, `scp`, `rsync`, and `git` for millisecond subsequent opens:
 ```sshconfig
 Host staging-*
   ControlMaster auto
-  ControlPath ~/.ssh/cm-%C
+  ControlPath ~/.ssh/sockets/cm-%C
   ControlPersist 10m
 ```
-- `ControlMaster auto`: create a master socket if none exists, otherwise reuse it.
-- `ControlPath ~/.ssh/cm-%C`: `%C` is a short SHA1 hash of `%l%h%p%r`, preventing Unix domain socket path length limits (macOS limit is 104 bytes!).
-- `ControlPersist 10m`: keep the background master connection alive for 10 minutes after the last client exits (`yes` keeps it indefinitely; `no` closes with the first client).
+- **Always use `%C`** (short hash) in `ControlPath` to avoid the macOS 104-byte Unix socket path limit (`ControlPath too long`). Ensure the directory exists with `chmod 700`.
+- Disable multiplexing on a specific host with `ControlMaster no` and `ControlPath none`.
 
-## Pitfalls
-- **Never** use a long `ControlPath` like `~/.ssh/controlmasters/%r@%h:%p` on macOS—long hostnames exceed the 104-byte Unix socket path limit and fail with `ControlPath too long`. Always prefer `~/.ssh/cm-%C` (or `/tmp/ssh-%C`).
-- Ensure the directory containing `ControlPath` exists and is `0700` (e.g. `~/.ssh`).
-- To disable multiplexing on a specific host: `ControlMaster no` and `ControlPath none`.
+## Modern Network & Idle-Channel Controls
+- **`AddressFamily inet`**: force IPv4 when broken IPv6 routes cause 30-second connection stalls.
+- **`ChannelTimeout`** (OpenSSH 9.2+): auto-close idle channels by type (`session`, `agent-connection`, `direct-tcpip`, `forwarded-tcpip`, `global`):
+```sshconfig
+Host prod-*
+  ChannelTimeout session=30m agent-connection=5m
+```
+- `Compression no` (default; avoids CRIME-like side-channel risk when forwarding untrusted traffic).

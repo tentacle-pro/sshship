@@ -18,15 +18,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_eight_skills_are_embedded_and_non_empty() {
-        assert_eq!(SKILLS.len(), 8);
+    fn all_nine_skills_are_embedded_and_non_empty() {
+        assert_eq!(SKILLS.len(), 9);
         for s in SKILLS {
             assert!(!s.content.trim().is_empty(), "skill {} is empty", s.name);
             assert!(get_skill(s.name).is_some());
         }
         let prompt = build_system_prompt();
         assert!(prompt.contains("precedence-and-matching"));
-        assert!(prompt.contains("macos-and-quirks"));
+        assert!(prompt.contains("session-and-automation"));
     }
 
     #[test]

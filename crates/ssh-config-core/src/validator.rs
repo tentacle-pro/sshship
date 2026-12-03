@@ -5,7 +5,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -85,8 +88,9 @@ pub fn validate_config_str(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!(
-        "sshship-validate-{}-{nanos}.conf",
+        "sshship-validate-{}-{seq}-{nanos}.conf",
         std::process::id()
     ));
 

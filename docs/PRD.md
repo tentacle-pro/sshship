@@ -58,13 +58,18 @@ AI 助手的工作流：
 | **Phase 0（技术验证）** | 验证 NSH TUI + Ghostty + TTY 让渡 + LM Studio Tool Calling | `docs/TECH_SPIKE.md` 结论与最小可运行原型 |
 | **Phase 1（核心引擎与 Skills）** | 无损解析写回引擎 + `ssh_config(5)` 蒸馏 Skills | `ssh-config-core`、`skills/`、完整单测 |
 | **Phase 2（本地 AI 闭环）** | 接入 LM Studio 打通“对话 → 提案 → 校验 → Diff → 写回” | `ssh-agent-core` + CLI/TUI 端到端闭环 |
-| **Phase 3（完整 TUI 与发布）** | 补齐 `sshs` 级搜索直连、备份回滚、开源发布文档 | `tui-app`、README、Homebrew / Cargo 发布 |
+| **Phase 3（基础 TUI 与发布）** | 补齐 `sshs` 级搜索直连、AI 对话维护、Diff 审批写回、备份回滚与 Homebrew 分发 | `tui-app`（`sshship` 二进制）、README、Homebrew Formula |
+| **Phase 3.5（Keychain 与新主机引导）** | 认证优先级链（私钥 → macOS Keychain → 终端输入）与新主机一键引导（独立 ed25519 密钥 + `ssh-copy-id` + 掩码密码弹窗，密码绝不进 AI 上下文） | `security-framework` 集成、`SSH_ASKPASS` 隐藏模式、引导弹窗与 AI 预填联动 |
 
 ## 6. 已确认决策与待定项
 
 - **已确认**：
-  - 项目名 & GitHub 仓库名：**`sshship`**
+  - 项目名 & GitHub 仓库名：**`sshship`**（`tentacle-pro/sshship`）
   - 开源协议：**Apache-2.0**
   - MVP 写入范围：先简单处理，AI 新增与修改默认直接操作主文件 `~/.ssh/config`，不做多文件 `Include` 自动分组（后续版本再迭代）。
+  - 认证与密钥策略（Phase 3.5）：
+    - 认证优先级：`私钥文件` → `macOS Keychain`（原生 `security-framework` Crate，Service `sshship.ssh.password`，Account `<user>@<hostname>:<port>`，借助 OpenSSH 原生 `SSH_ASKPASS` 传密）→ `终端交互输入`。
+    - 密钥策略：默认每台新主机生成**独立 ed25519 密钥**（`~/.ssh/id_ed25519_<alias>`），方便按主机切分移交运维人员。
+    - 安全红线：明文密码**绝不进入 AI 对话上下文**；AI 仅负责预填主机参数并唤起 TUI 掩码密码弹窗。
 - **待确认**：
   - AI 对话历史是否需要本地持久化（仅内存会话 vs 写入本地状态目录 `~/.local/state/sshship/`）。
