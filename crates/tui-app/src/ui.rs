@@ -305,6 +305,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let form_url = signal("http://127.0.0.1:1234/v1".to_string());
     let form_key = signal(String::new());
     let form_model = signal(String::new());
+    let form_error = signal(Option::<String>::None);
 
     // Host bootstrap wizard drafts (password is masked & never sent to AI)
     let boot_alias = signal(String::new());
@@ -316,6 +317,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let boot_save_keychain = signal(true);
     let boot_setup_key = signal(true);
     let boot_sync_terminfo = signal(true);
+    let boot_error = signal(Option::<String>::None);
 
     let search_ref = element_ref();
     let chat_ref = element_ref();
@@ -369,6 +371,7 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let toggle_settings = move || {
+        form_error.set(None);
         if active_pane.get() == ActivePane::Settings {
             focus_chat();
         } else {
@@ -380,6 +383,7 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let toggle_bootstrap = move || {
+        boot_error.set(None);
         if active_pane.get() == ActivePane::Bootstrap {
             focus_chat();
         } else {
@@ -455,6 +459,7 @@ pub fn SshshipApp() -> impl IntoElement {
                         boot_user.set(prefill.user);
                         boot_proxy.set(prefill.proxy_jump.unwrap_or_default());
                         boot_password.set(String::new());
+                        boot_error.set(None);
                         chat_ref.blur();
                         search_ref.blur();
                         active_pane.set(ActivePane::Bootstrap);
@@ -602,18 +607,17 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let submit_new_provider = move || {
+        form_error.set(None);
         let name = form_name.get().trim().to_string();
         let base_url = form_url.get().trim().to_string();
         if name.is_empty() || base_url.is_empty() {
-            push_entry(
-                ChatEntryKind::Error,
-                tr(
-                    lang.get(),
-                    "Provider name and Base URL cannot be empty.",
-                    "后端名称和 Base URL 不能为空。",
-                )
-                .to_string(),
-            );
+            let msg = tr(
+                lang.get(),
+                "Provider name and Base URL cannot be empty.",
+                "后端名称和 Base URL 不能为空。",
+            )
+            .to_string();
+            form_error.set(Some(msg));
             return;
         }
         let api_key = {
@@ -652,19 +656,18 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let submit_bootstrap = move || {
+        boot_error.set(None);
         let alias = boot_alias.get().trim().to_string();
         let hostname = boot_hostname.get().trim().to_string();
         let user = boot_user.get().trim().to_string();
         if alias.is_empty() || hostname.is_empty() || user.is_empty() {
-            push_entry(
-                ChatEntryKind::Error,
-                tr(
-                    lang.get(),
-                    "Bootstrap failed: Alias, HostName, and User are required.",
-                    "接入新主机失败：Alias、HostName 和 User 不能为空。",
-                )
-                .to_string(),
-            );
+            let msg = tr(
+                lang.get(),
+                "Alias, HostName, and User are required.",
+                "Alias、HostName 和 User 不能为空。",
+            )
+            .to_string();
+            boot_error.set(Some(msg));
             return;
         }
         let port = {
@@ -1292,7 +1295,17 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                 )
                                                             })),
                                                     ),
-                                            ),
+                                            )
+                                            .child(when(
+                                                move || form_error.get().is_some(),
+                                                move || {
+                                                    text(format!(
+                                                        "✕ {}",
+                                                        form_error.get().unwrap_or_default()
+                                                    ))
+                                                    .text_color(move || theme().destructive)
+                                                },
+                                            )),
                                     )
                             },
                         ))
@@ -1582,6 +1595,16 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     })),
                                             ),
                                     )
+                                    .child(when(
+                                        move || boot_error.get().is_some(),
+                                        move || {
+                                            text(format!(
+                                                "✕ {}",
+                                                boot_error.get().unwrap_or_default()
+                                            ))
+                                            .text_color(move || theme().destructive)
+                                        },
+                                    ))
                             },
                         ))
                         .child(when(
