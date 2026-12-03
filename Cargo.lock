@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-agent-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "reqwest",
  "serde",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-config-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "security-framework",
  "serde",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "sshship"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "crossterm",
  "env_logger",
