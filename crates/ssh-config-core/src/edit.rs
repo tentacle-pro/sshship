@@ -1,0 +1,278 @@
+//! Safe block-level editing operations and static configuration audits.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::cst::{Block, ConfigDocument, DirectiveLine, HostBlock, LineItem};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectiveSpec {
+    pub key: String,
+    pub value: String,
+}
+
+impl DirectiveSpec {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditWarning {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Error)]
+pub enum EditError {
+    #[error("host alias `{0}` cannot be empty or contain newlines")]
+    InvalidAlias(String),
+    #[error("host `{0}` not found")]
+    HostNotFound(String),
+    #[error("host `{0}` is part of a multi-pattern Host block ({1}); refusing implicit delete")]
+    MultiPatternHost(String, String),
+}
+
+/// OpenSSH directives that accumulate multiple values instead of first-match-wins overwrite.
+pub fn is_multi_value_directive(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "identityfile"
+            | "certificatefile"
+            | "localforward"
+            | "remoteforward"
+            | "dynamicforward"
+            | "sendenv"
+            | "setenv"
+            | "include"
+            | "globalknownhostsfile"
+            | "userknownhostsfile"
+    )
+}
+
+impl ConfigDocument {
+    /// Insert a new `Host <alias>` block or update an existing single-pattern `Host <alias>` block.
+    ///
+    /// - Preserves existing comments, blank lines, indentation, and directive order.
+    /// - Respects OpenSSH first-match-wins: new blocks are inserted *before* any catch-all `Host *` block.
+    /// - Handles multi-value directives (e.g. `IdentityFile`, `LocalForward`) without overwriting existing ones.
+    pub fn upsert_host(
+        &mut self,
+        alias: &str,
+        directives: &[DirectiveSpec],
+    ) -> Result<(), EditError> {
+        validate_alias(alias)?;
+
+        if let Some(block) = self.find_exact_host_mut(alias) {
+            apply_directives_to_block(block, directives);
+            return Ok(());
+        }
+
+        let header_raw = if alias.contains(char::is_whitespace) {
+            format!("Host \"{alias}\"")
+        } else {
+            format!("Host {alias}")
+        };
+
+        let mut items: Vec<LineItem> = directives
+            .iter()
+            .map(|d| LineItem::Directive(DirectiveLine::new("  ", &d.key, &d.value)))
+            .collect();
+
+        // Find insertion index: before the first catch-all `Host *` block, if any.
+        let insert_idx = self
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::Host(h) if h.is_catch_all_wildcard()))
+            .unwrap_or(self.blocks.len());
+
+        // Ensure clean blank-line separation around the inserted block.
+        if insert_idx > 0 && !ends_with_blank(&self.blocks[insert_idx - 1]) {
+            push_blank_to_block(&mut self.blocks[insert_idx - 1]);
+        }
+        if insert_idx < self.blocks.len() {
+            items.push(LineItem::Blank(String::new()));
+        }
+
+        self.blocks.insert(
+            insert_idx,
+            Block::Host(HostBlock {
+                header_raw,
+                patterns: vec![alias.to_string()],
+                items,
+            }),
+        );
+        self.trailing_newline = true;
+        Ok(())
+    }
+
+    /// Update and/or remove specific directives on an existing `Host <alias>` block.
+    pub fn update_directives(
+        &mut self,
+        alias: &str,
+        set: &[DirectiveSpec],
+        remove_keys: &[String],
+    ) -> Result<(), EditError> {
+        validate_alias(alias)?;
+        let block = self
+            .find_exact_host_mut(alias)
+            .ok_or_else(|| EditError::HostNotFound(alias.to_string()))?;
+
+        if !remove_keys.is_empty() {
+            block.items.retain(|item| match item {
+                LineItem::Directive(d) => !remove_keys
+                    .iter()
+                    .any(|rk| d.key.eq_ignore_ascii_case(rk)),
+                _ => true,
+            });
+        }
+
+        apply_directives_to_block(block, set);
+        Ok(())
+    }
+
+    /// Delete an exact single-pattern `Host <alias>` block.
+    pub fn delete_host(&mut self, alias: &str) -> Result<(), EditError> {
+        validate_alias(alias)?;
+
+        if let Some(pos) = self
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::Host(h) if h.patterns.len() == 1 && h.patterns[0] == alias))
+        {
+            self.blocks.remove(pos);
+            return Ok(());
+        }
+
+        // Check if alias exists inside a multi-pattern block and return a clear error
+        if let Some(Block::Host(h)) = self
+            .blocks
+            .iter()
+            .find(|b| matches!(b, Block::Host(h) if h.patterns.iter().any(|p| p == alias)))
+        {
+            return Err(EditError::MultiPatternHost(
+                alias.to_string(),
+                h.patterns.join(" "),
+            ));
+        }
+
+        Err(EditError::HostNotFound(alias.to_string()))
+    }
+
+    /// Run static best-practice and security checks on the parsed config.
+    pub fn audit_warnings(&self) -> Vec<AuditWarning> {
+        let mut warnings = Vec::new();
+        let mut seen_catch_all = false;
+
+        for block in &self.blocks {
+            if let Block::Host(h) = block {
+                if seen_catch_all && !h.is_catch_all_wildcard() {
+                    warnings.push(AuditWarning {
+                        code: "HOST_WILDCARD_PRECEDENCE".to_string(),
+                        message: format!(
+                            "`Host *` appears before `Host {}`; due to OpenSSH first-match-wins, settings in `Host *` will override later blocks.",
+                            h.patterns.join(" ")
+                        ),
+                    });
+                }
+                if h.is_catch_all_wildcard() {
+                    seen_catch_all = true;
+                    if h.first_directive_value("ForwardAgent")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+                    {
+                        warnings.push(AuditWarning {
+                            code: "GLOBAL_FORWARD_AGENT".to_string(),
+                            message: "`ForwardAgent yes` is enabled under `Host *`; this exposes your SSH agent to every host you connect to.".to_string(),
+                        });
+                    }
+                }
+                if h.first_directive_value("StrictHostKeyChecking")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+                {
+                    warnings.push(AuditWarning {
+                        code: "STRICT_HOST_KEY_DISABLED".to_string(),
+                        message: format!(
+                            "`StrictHostKeyChecking no` in `Host {}` disables MITM protection; prefer `accept-new`.",
+                            h.patterns.join(" ")
+                        ),
+                    });
+                }
+            }
+        }
+
+        warnings
+    }
+
+    fn find_exact_host_mut(&mut self, alias: &str) -> Option<&mut HostBlock> {
+        self.blocks.iter_mut().find_map(|b| match b {
+            Block::Host(h) if h.patterns.len() == 1 && h.patterns[0] == alias => Some(h),
+            _ => None,
+        })
+    }
+}
+
+fn validate_alias(alias: &str) -> Result<(), EditError> {
+    if alias.trim().is_empty() || alias.contains('\n') || alias.contains('\r') {
+        return Err(EditError::InvalidAlias(alias.to_string()));
+    }
+    Ok(())
+}
+
+fn apply_directives_to_block(block: &mut HostBlock, directives: &[DirectiveSpec]) {
+    let indent = block.detected_indent();
+
+    for spec in directives {
+        if is_multi_value_directive(&spec.key) {
+            let already_exists = block.items.iter().any(|item| match item {
+                LineItem::Directive(d) => {
+                    d.key.eq_ignore_ascii_case(&spec.key) && d.value == spec.value
+                }
+                _ => false,
+            });
+            if !already_exists {
+                insert_before_trailing_blanks(
+                    &mut block.items,
+                    LineItem::Directive(DirectiveLine::new(indent.clone(), &spec.key, &spec.value)),
+                );
+            }
+        } else if let Some(LineItem::Directive(existing)) = block.items.iter_mut().find(|item| {
+            matches!(item, LineItem::Directive(d) if d.key.eq_ignore_ascii_case(&spec.key))
+        }) {
+            existing.set_value(&spec.value);
+        } else {
+            insert_before_trailing_blanks(
+                &mut block.items,
+                LineItem::Directive(DirectiveLine::new(indent.clone(), &spec.key, &spec.value)),
+            );
+        }
+    }
+}
+
+fn insert_before_trailing_blanks(items: &mut Vec<LineItem>, new_item: LineItem) {
+    let mut pos = items.len();
+    while pos > 0 && matches!(items[pos - 1], LineItem::Blank(_)) {
+        pos -= 1;
+    }
+    items.insert(pos, new_item);
+}
+
+fn ends_with_blank(block: &Block) -> bool {
+    let items = match block {
+        Block::Preamble(i) => i,
+        Block::Host(h) => &h.items,
+        Block::Match(m) => &m.items,
+    };
+    matches!(items.last(), Some(LineItem::Blank(_)))
+}
+
+fn push_blank_to_block(block: &mut Block) {
+    let items = match block {
+        Block::Preamble(i) => i,
+        Block::Host(h) => &mut h.items,
+        Block::Match(m) => &mut m.items,
+    };
+    items.push(LineItem::Blank(String::new()));
+}

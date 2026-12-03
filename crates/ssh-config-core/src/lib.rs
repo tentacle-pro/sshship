@@ -1,0 +1,172 @@
+//! `ssh-config-core`: Lossless OpenSSH `~/.ssh/config` engine for `sshship`.
+
+pub mod cst;
+pub mod diff;
+pub mod edit;
+pub mod safe_io;
+pub mod validator;
+
+pub use cst::{Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MatchBlock};
+pub use diff::unified_diff;
+pub use edit::{AuditWarning, DirectiveSpec, EditError, is_multi_value_directive};
+pub use safe_io::{SafeIoError, WriteReceipt, check_permissions, list_backups, restore_backup, write_config_safely};
+pub use validator::{EffectiveConfig, ValidationError, inspect_effective_config, validate_config_str};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_CONFIG: &str = "\
+# Global header comment
+Include config.d/*
+
+Host bastion-hk
+  HostName 203.0.113.10 # HK jump box
+  User ops
+  Port=2222
+  IdentityFile ~/.ssh/id_ed25519_bastion
+
+Match host *.internal exec \"true\"
+  User corp
+
+Host \"My Server\" alias2
+    HostName 10.0.0.5
+    LocalForward 8080 127.0.0.1:80
+    LocalForward 5432 127.0.0.1:5432
+
+Host *
+  ServerAliveInterval 60
+  AddKeysToAgent yes
+";
+
+    #[test]
+    fn lossless_round_trip_preserves_every_byte() {
+        let doc = ConfigDocument::parse(SAMPLE_CONFIG);
+        assert_eq!(doc.to_config_string(), SAMPLE_CONFIG);
+    }
+
+    #[test]
+    fn lossless_round_trip_crlf_and_no_trailing_newline() {
+        let crlf = "# win\r\nHost demo\r\n  HostName 1.2.3.4";
+        let doc = ConfigDocument::parse(crlf);
+        assert_eq!(doc.to_config_string(), crlf);
+    }
+
+    #[test]
+    fn list_hosts_extracts_metadata_and_skips_match() {
+        let doc = ConfigDocument::parse(SAMPLE_CONFIG);
+        let hosts = doc.list_hosts();
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts[0].alias, "bastion-hk");
+        assert_eq!(hosts[0].hostname.as_deref(), Some("203.0.113.10"));
+        assert_eq!(hosts[0].port.as_deref(), Some("2222"));
+        assert_eq!(hosts[1].alias, "My Server");
+        assert_eq!(hosts[1].patterns, vec!["My Server", "alias2"]);
+        assert!(hosts[2].is_wildcard);
+    }
+
+    #[test]
+    fn upsert_new_host_inserts_before_host_star() {
+        let mut doc = ConfigDocument::parse(SAMPLE_CONFIG);
+        doc.upsert_host(
+            "prod-db",
+            &[
+                DirectiveSpec::new("HostName", "10.0.1.25"),
+                DirectiveSpec::new("User", "deploy"),
+                DirectiveSpec::new("ProxyJump", "bastion-hk"),
+            ],
+        )
+        .unwrap();
+
+        let rendered = doc.to_config_string();
+        let prod_pos = rendered.find("Host prod-db").unwrap();
+        let star_pos = rendered.find("Host *").unwrap();
+        assert!(prod_pos < star_pos, "new host must be placed before Host *");
+        // Comments & Match block remain untouched
+        assert!(rendered.contains("# HK jump box"));
+        assert!(rendered.contains("Match host *.internal"));
+    }
+
+    #[test]
+    fn upsert_existing_host_preserves_indent_inline_comment_and_multivalue() {
+        let mut doc = ConfigDocument::parse(SAMPLE_CONFIG);
+        doc.upsert_host(
+            "bastion-hk",
+            &[
+                DirectiveSpec::new("Port", "2200"),
+                DirectiveSpec::new("IdentityFile", "~/.ssh/id_ed25519_backup"),
+            ],
+        )
+        .unwrap();
+
+        let rendered = doc.to_config_string();
+        assert!(rendered.contains("  Port=2200"));
+        assert!(rendered.contains("  HostName 203.0.113.10 # HK jump box"));
+        assert!(rendered.contains("  IdentityFile ~/.ssh/id_ed25519_bastion"));
+        assert!(rendered.contains("  IdentityFile ~/.ssh/id_ed25519_backup"));
+    }
+
+    #[test]
+    fn audit_catches_host_star_at_top_and_forward_agent() {
+        let bad = "Host *\n  ForwardAgent yes\n\nHost prod\n  HostName 10.0.0.1\n  StrictHostKeyChecking no\n";
+        let doc = ConfigDocument::parse(bad);
+        let warnings = doc.audit_warnings();
+        let codes: Vec<&str> = warnings.iter().map(|w| w.code.as_str()).collect();
+        assert!(codes.contains(&"GLOBAL_FORWARD_AGENT"));
+        assert!(codes.contains(&"HOST_WILDCARD_PRECEDENCE"));
+        assert!(codes.contains(&"STRICT_HOST_KEY_DISABLED"));
+    }
+
+    #[test]
+    fn unified_diff_reports_minimal_hunk() {
+        let mut doc = ConfigDocument::parse(SAMPLE_CONFIG);
+        doc.upsert_host("bastion-hk", &[DirectiveSpec::new("Port", "2200")])
+            .unwrap();
+        let diff = unified_diff(SAMPLE_CONFIG, &doc.to_config_string(), "config");
+        assert!(diff.contains("-  Port=2222"));
+        assert!(diff.contains("+  Port=2200"));
+    }
+
+    #[test]
+    fn ssh_g_validates_valid_and_rejects_invalid_config() {
+        let valid = "Host prod-db\n  HostName 10.0.1.25\n  User deploy\n  Port 2222\n";
+        let eff = validate_config_str(valid, "prod-db").expect("valid config should pass ssh -G");
+        assert_eq!(eff.first("hostname"), Some("10.0.1.25"));
+        assert_eq!(eff.first("user"), Some("deploy"));
+        assert_eq!(eff.first("port"), Some("2222"));
+
+        let invalid = "Host broken\n  NotARealSshDirective foo\n";
+        let err = validate_config_str(invalid, "broken").unwrap_err();
+        assert!(
+            err.to_string()
+                .to_ascii_lowercase()
+                .contains("notarealsshdirective"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn safe_write_creates_backup_and_0600_perms() {
+        let base = std::env::temp_dir().join(format!("sshship-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("config");
+        let backups = base.join("backups");
+
+        let v1 = "Host demo\n  HostName 10.0.0.1\n";
+        let v2 = "Host demo\n  HostName 10.0.0.2\n";
+
+        let r1 = write_config_safely(&target, &backups, v1, "demo").unwrap();
+        assert!(r1.backup_path.is_none());
+        assert!(check_permissions(&target).is_none());
+
+        let r2 = write_config_safely(&target, &backups, v2, "demo").unwrap();
+        let bak = r2.backup_path.expect("second write should create backup");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), v1);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), v2);
+
+        restore_backup(&bak, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), v1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
