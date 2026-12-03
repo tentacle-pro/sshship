@@ -172,10 +172,11 @@ CONFIG FILE:
 
 KEYS IN TUI:
   Enter (in HOSTS)        Connect to selected Host via system `ssh`
+  Ctrl+G                  Inspect effective OpenSSH config (`ssh -G`) for selected Host
   Tab / Esc               Switch focus between HOSTS and Chat
   Ctrl+Y / Ctrl+N         Confirm or reject pending AI proposal
   Ctrl+P                  Open local LLM provider API settings
-  Ctrl+B                  Open New Host Bootstrap wizard
+  Ctrl+B / n (in HOSTS)   Open New Host Bootstrap wizard
   Ctrl+R                  Reload ~/.ssh/config from disk
   Ctrl+Q                  Quit sshship"
 }

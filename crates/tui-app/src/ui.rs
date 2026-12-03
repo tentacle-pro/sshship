@@ -20,7 +20,7 @@ use nsh_base::theme;
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 use ssh_agent_core::ChangeProposal;
-use ssh_config_core::HostSummary;
+use ssh_config_core::{ConfigDocument, HostSummary};
 
 use crate::config::ProviderProfile;
 use crate::worker::{BootstrapRequest, WorkerCmd, WorkerEvent};
@@ -54,6 +54,7 @@ pub struct ChatEntry {
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub hosts: Vec<HostSummary>,
+    pub raw_config: String,
     pub filter_query: String,
     pub selected_alias: Option<String>,
     pub providers: Vec<ProviderProfile>,
@@ -96,6 +97,7 @@ pub fn bridge() -> &'static AppBridge {
         evt_rx: Mutex::new(None),
         snapshot: Mutex::new(UiSnapshot {
             hosts: Vec::new(),
+            raw_config: String::new(),
             filter_query: String::new(),
             selected_alias: None,
             providers: Vec::new(),
@@ -137,6 +139,7 @@ pub fn init_bridge(
 
     *b.snapshot.lock().unwrap() = UiSnapshot {
         hosts: Vec::new(),
+        raw_config: String::new(),
         filter_query: String::new(),
         selected_alias: None,
         providers,
@@ -254,6 +257,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let snap = bridge().snapshot.lock().unwrap().clone();
 
     let hosts = signal(snap.hosts);
+    let raw_config = signal(snap.raw_config);
     let filter_query = signal(snap.filter_query);
     let selected_alias = signal(snap.selected_alias);
 
@@ -306,6 +310,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let save_snapshot = move || {
         let mut s = bridge().snapshot.lock().unwrap();
         s.hosts = hosts.get();
+        s.raw_config = raw_config.get();
         s.filter_query = filter_query.get();
         s.selected_alias = selected_alias.get();
         s.providers = providers.get();
@@ -399,6 +404,7 @@ pub fn SshshipApp() -> impl IntoElement {
                     }
                     WorkerEvent::ConfigLoaded {
                         hosts: list,
+                        raw_content,
                         audit_lines,
                         perm_warning,
                     } => {
@@ -408,6 +414,7 @@ pub fn SshshipApp() -> impl IntoElement {
                             selected_alias.set(Some(first.alias.clone()));
                         }
                         hosts.set(list);
+                        raw_config.set(raw_content);
                         if let Some(pw) = perm_warning {
                             push_entry(ChatEntryKind::Error, format!("权限提示: {pw}"));
                         }
@@ -449,12 +456,14 @@ pub fn SshshipApp() -> impl IntoElement {
                     }
                     WorkerEvent::ProposalWritten {
                         hosts: list,
+                        raw_content,
                         backup_note,
                     } => {
                         bridge()
                             .has_pending_proposal
                             .store(false, Ordering::SeqCst);
                         hosts.set(list);
+                        raw_config.set(raw_content);
                         push_entry(ChatEntryKind::Success, backup_note);
                     }
                     WorkerEvent::Error(err) => {
@@ -631,6 +640,7 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+q", move |_| {
         bridge().exit_requested.store(true, Ordering::SeqCst);
     });
+    on_key("ctrl+g", move |_| inspect_selected());
     on_key("ctrl+y", move |_| confirm_proposal());
     on_key("ctrl+n", move |_| reject_proposal());
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
@@ -765,14 +775,15 @@ pub fn SshshipApp() -> impl IntoElement {
                 ),
         )
         .child(
-            // Main Body: Left Hosts Sidebar + Right Chat/Settings Pane
+            // Main Body: 3-pane adaptive layout (Left HOSTS | Center flex_1 CHAT | Right INSPECTOR)
             view()
                 .flex_1()
                 .flex_row()
                 .child(
-                    // Left pane: 34 columns (272px)
+                    // Left pane: content-fitted (min 20 cols = 160px), never wraps, bottom kept clean
                     view()
-                        .w(px(272.0))
+                        .flex_shrink_0()
+                        .min_w(px(160.0))
                         .flex_col()
                         .border_r_1()
                         .border_color(move || {
@@ -889,16 +900,20 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 selected_alias.set(Some(alias_click.clone()));
                                                 focus_hosts();
                                             })
-                                            .child(text(move || {
-                                                let h = item.get();
-                                                if h.is_wildcard {
-                                                    format!("* {}", h.alias)
-                                                } else {
-                                                    h.alias
-                                                }
-                                            }))
+                                            .child(
+                                                text(move || {
+                                                    let h = item.get();
+                                                    if h.is_wildcard {
+                                                        format!("* {}", h.alias)
+                                                    } else {
+                                                        h.alias
+                                                    }
+                                                })
+                                                .whitespace_nowrap(),
+                                            )
                                             .child(
                                                 text(move || format_host_subtitle(&item.get()))
+                                                    .whitespace_nowrap()
                                                     .text_color(move || {
                                                         if selected_alias.get().as_deref()
                                                             == Some(alias_sub.as_str())
@@ -912,62 +927,6 @@ pub fn SshshipApp() -> impl IntoElement {
                                     },
                                 )),
                             ),
-                        )
-                        .child(
-                            // Quick action buttons
-                            view()
-                                .border_t_1()
-                                .border_color(move || theme().border)
-                                .pt_1()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    view()
-                                        .px_1()
-                                        .bg(move || theme().primary)
-                                        .text_color(move || theme().primary_foreground)
-                                        .on_press(connect_selected)
-                                        .child(text("[直连 SSH (Enter)]")),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap_1()
-                                        .child(
-                                            view()
-                                                .px_1()
-                                                .bg(move || theme().secondary)
-                                                .text_color(move || theme().secondary_foreground)
-                                                .on_press(toggle_bootstrap)
-                                                .child(text("[+ 接入主机]")),
-                                        )
-                                        .child(
-                                            view()
-                                                .px_1()
-                                                .bg(move || theme().secondary)
-                                                .text_color(move || theme().secondary_foreground)
-                                                .on_press(inspect_selected)
-                                                .child(text("[ssh -G]")),
-                                        )
-                                        .child(
-                                            view()
-                                                .px_1()
-                                                .bg(move || theme().secondary)
-                                                .text_color(move || theme().secondary_foreground)
-                                                .on_press(sync_terminfo_selected)
-                                                .child(text("[同步Terminfo]")),
-                                        )
-                                        .child(
-                                            view()
-                                                .px_1()
-                                                .bg(move || theme().secondary)
-                                                .text_color(move || theme().secondary_foreground)
-                                                .on_press(move || {
-                                                    send_cmd(WorkerCmd::RollbackLatest)
-                                                })
-                                                .child(text("[回滚]")),
-                                        ),
-                                ),
                         ),
                 )
                 .child(
@@ -1673,6 +1632,77 @@ pub fn SshshipApp() -> impl IntoElement {
                                     )
                             },
                         )),
+                )
+                .child(
+                    // Right pane: Host Config Inspector (content-fitted, never wraps) + Actions
+                    view()
+                        .flex_shrink_0()
+                        .min_w(px(208.0))
+                        .flex_col()
+                        .border_l_1()
+                        .border_color(move || theme().border)
+                        .p_1()
+                        .gap_1()
+                        .child(
+                            text(move || match selected_alias.get() {
+                                Some(alias) => format!("CONFIG · {alias}"),
+                                None => "CONFIG · 未选择主机".to_string(),
+                            })
+                            .whitespace_nowrap()
+                            .text_color(move || theme().primary),
+                        )
+                        .child(
+                            scroll().flex_1().child(
+                                view()
+                                    .flex_col()
+                                    .selectable(true)
+                                    .on_text_selection_change(|ev: &TextSelectionEvent| {
+                                        if !ev.text.is_empty() {
+                                            copy_to_system_clipboard(&ev.text);
+                                        }
+                                    })
+                                    .child(
+                                        text(move || {
+                                            let Some(alias) = selected_alias.get() else {
+                                                return "在左侧选择主机以预览其配置段。".to_string();
+                                            };
+                                            let raw = raw_config.get();
+                                            let blocks =
+                                                ConfigDocument::parse(&raw).get_host_blocks(&alias);
+                                            if blocks.is_empty() {
+                                                format!("未找到 `{alias}` 的原始配置段。")
+                                            } else {
+                                                blocks.join("\n\n")
+                                            }
+                                        })
+                                        .whitespace_nowrap(),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            view()
+                                .border_t_1()
+                                .border_color(move || theme().border)
+                                .pt_1()
+                                .flex_row()
+                                .gap_1()
+                                .child(
+                                    view()
+                                        .px_1()
+                                        .bg(move || theme().secondary)
+                                        .text_color(move || theme().secondary_foreground)
+                                        .on_press(sync_terminfo_selected)
+                                        .child(text("[同步 Terminfo]").whitespace_nowrap()),
+                                )
+                                .child(
+                                    view()
+                                        .px_1()
+                                        .bg(move || theme().secondary)
+                                        .text_color(move || theme().secondary_foreground)
+                                        .on_press(move || send_cmd(WorkerCmd::RollbackLatest))
+                                        .child(text("[回滚配置]").whitespace_nowrap()),
+                                ),
+                        ),
                 ),
         )
         .child(
@@ -1686,11 +1716,11 @@ pub fn SshshipApp() -> impl IntoElement {
                 .child(
                     text(move || match active_pane.get() {
                         ActivePane::Hosts => {
-                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
+                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Ctrl+G 生效配置 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
                         }
                         ActivePane::Search => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         ActivePane::Chat => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+B 接入主机 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+G 生效配置 · Ctrl+B 接入主机 · Ctrl+P API配置"
                         }
                         ActivePane::Settings => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"

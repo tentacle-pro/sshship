@@ -69,6 +69,7 @@ pub enum WorkerEvent {
     },
     ConfigLoaded {
         hosts: Vec<HostSummary>,
+        raw_content: String,
         audit_lines: Vec<String>,
         perm_warning: Option<String>,
     },
@@ -81,6 +82,7 @@ pub enum WorkerEvent {
     ProposalChanged(Option<ChangeProposal>),
     ProposalWritten {
         hosts: Vec<HostSummary>,
+        raw_content: String,
         backup_note: String,
     },
     Error(String),
@@ -326,7 +328,11 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                         .map(|p| format!("已写入配置（备份：{}）", p.display()))
                         .unwrap_or_else(|| "已写入新配置文件（0600 权限）。".to_string());
                     let _ = evt_tx.send(WorkerEvent::ProposalChanged(None));
-                    let _ = evt_tx.send(WorkerEvent::ProposalWritten { hosts, backup_note });
+                    let _ = evt_tx.send(WorkerEvent::ProposalWritten {
+                        hosts,
+                        raw_content: content,
+                        backup_note,
+                    });
                 }
                 Err(e) => {
                     let _ = evt_tx.send(WorkerEvent::Error(format!("写入失败: {e}")));
@@ -626,6 +632,7 @@ fn emit_config_snapshot(path: &PathBuf, content: &str, evt_tx: &Sender<WorkerEve
     let perm_warning = check_permissions(path);
     let _ = evt_tx.send(WorkerEvent::ConfigLoaded {
         hosts,
+        raw_content: content.to_string(),
         audit_lines,
         perm_warning,
     });
