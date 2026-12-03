@@ -151,7 +151,7 @@ pub fn init_bridge(
             ChatEntry {
                 id: 2,
                 kind: ChatEntryKind::System,
-                text: "提示：Tab 切换左右区域 · Esc 随时回到 HOSTS · 左侧 / 搜索、j/k 选主机、Enter 直连 · Ctrl+P 配置模型 API".to_string(),
+                text: "提示：Esc 切换 HOSTS区 · Tab 切换 CHAT区 · Ctrl+P 配置模型 API".to_string(),
             },
         ],
         Lang::En => vec![
@@ -163,7 +163,7 @@ pub fn init_bridge(
             ChatEntry {
                 id: 2,
                 kind: ChatEntryKind::System,
-                text: "Tips: Tab switches panes · Esc jumps to HOSTS · / search, j/k select, Enter connect · Ctrl+P API settings".to_string(),
+                text: "Tips: Esc -> HOSTS · Tab -> CHAT · Ctrl+P API settings".to_string(),
             },
         ],
     };
@@ -956,19 +956,26 @@ pub fn SshshipApp() -> impl IntoElement {
                         .child(
                             text(move || {
                                 let dot = if connected.get() { "●" } else { "○" };
+                                let model = active_model.get();
+                                let model_label = if connected.get() && model.trim().is_empty() {
+                                    tr(lang.get(), "Select model", "未选模型").to_string()
+                                } else {
+                                    model
+                                };
                                 let state = if busy.get() {
                                     tr(lang.get(), " · thinking", " · 思考中")
                                 } else {
                                     ""
                                 };
                                 format!(
-                                    "{dot} [{}] {}{state}",
+                                    "{dot} [{}] {model_label}{state}",
                                     active_provider.get(),
-                                    active_model.get()
                                 )
                             })
                             .text_color(move || {
-                                if connected.get() {
+                                if connected.get() && active_model.get().trim().is_empty() {
+                                    theme().destructive
+                                } else if connected.get() {
                                     theme().primary
                                 } else {
                                     theme().muted_foreground
@@ -2789,25 +2796,6 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .child(
                                             text(move || {
                                                 tr(lang.get(), "[Sync Terminfo]", "[同步 Terminfo]")
-                                            })
-                                            .whitespace_nowrap(),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .px_1()
-                                        .bg(move || theme().secondary)
-                                        .text_color(move || theme().secondary_foreground)
-                                        .on_press(move || {
-                                            if busy.get() {
-                                                notify_busy();
-                                            } else {
-                                                send_cmd(WorkerCmd::RollbackLatest);
-                                            }
-                                        })
-                                        .child(
-                                            text(move || {
-                                                tr(lang.get(), "[Rollback Config]", "[回滚配置]")
                                             })
                                             .whitespace_nowrap(),
                                         ),

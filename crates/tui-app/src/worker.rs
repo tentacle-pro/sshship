@@ -57,6 +57,7 @@ pub enum WorkerCmd {
     ReloadConfig,
     CheckConfig,
     QueryHostAuth(String),
+    #[allow(dead_code)]
     RollbackLatest,
 }
 
@@ -169,6 +170,20 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
         match cmd {
             WorkerCmd::SwitchProvider(new_idx) => {
                 if let Some(profile) = providers.get(new_idx).cloned() {
+                    let new_cfg = AppConfig {
+                        default_provider: profile.name.clone(),
+                        ssh_config_path: opts.saved_ssh_config_path.clone(),
+                        exit_on_disconnect: opts.exit_on_disconnect,
+                        providers: providers.clone(),
+                    };
+                    if let Err(e) = save_config(&opts.app_config_path, &new_cfg) {
+                        let _ = evt_tx.send(WorkerEvent::Error(e));
+                    } else {
+                        let _ = evt_tx.send(WorkerEvent::ProvidersUpdated {
+                            providers: providers.clone(),
+                            active_idx: new_idx,
+                        });
+                    }
                     switch_to_provider(
                         &mut session,
                         &mut discovered_models,
@@ -615,21 +630,44 @@ async fn discover_and_select(
             let chosen = profile
                 .default_model
                 .as_deref()
-                .and_then(|p| models.iter().find(|m| m.as_str() == p).cloned())
-                .unwrap_or_else(|| models[0].clone());
-            session.client_mut().set_model(chosen.clone());
-            let _ = evt_tx.send(WorkerEvent::ProviderChanged {
-                provider_name: profile.name.clone(),
-                provider_idx,
-                connected: true,
-                models,
-                active_model: chosen.clone(),
-            });
-            let msg = match current_lang() {
-                Lang::Zh => format!("已连接 [{}] · 模型: {chosen}", profile.name),
-                Lang::En => format!("Connected [{}] · Model: {chosen}", profile.name),
-            };
-            let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
+                .and_then(|p| models.iter().find(|m| m.as_str() == p).cloned());
+
+            if let Some(chosen) = chosen {
+                session.client_mut().set_model(chosen.clone());
+                let _ = evt_tx.send(WorkerEvent::ProviderChanged {
+                    provider_name: profile.name.clone(),
+                    provider_idx,
+                    connected: true,
+                    models,
+                    active_model: chosen.clone(),
+                });
+                let msg = match current_lang() {
+                    Lang::Zh => format!("已连接 [{}] · 模型: {chosen}", profile.name),
+                    Lang::En => format!("Connected [{}] · Model: {chosen}", profile.name),
+                };
+                let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
+            } else {
+                session.client_mut().set_model(String::new());
+                let count = models.len();
+                let _ = evt_tx.send(WorkerEvent::ProviderChanged {
+                    provider_name: profile.name.clone(),
+                    provider_idx,
+                    connected: true,
+                    models,
+                    active_model: String::new(),
+                });
+                let msg = match current_lang() {
+                    Lang::Zh => format!(
+                        "已连接 [{}]（拉取到 {count} 个模型），请在下方列表勾选一个模型。",
+                        profile.name
+                    ),
+                    Lang::En => format!(
+                        "Connected [{}] ({count} models fetched) — please select a model in the list.",
+                        profile.name
+                    ),
+                };
+                let _ = evt_tx.send(WorkerEvent::SystemLog(msg));
+            }
         }
         Ok(_) => {
             let _ = evt_tx.send(WorkerEvent::ProviderChanged {
