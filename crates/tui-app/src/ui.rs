@@ -321,6 +321,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let boot_save_keychain = signal(true);
     let boot_setup_key = signal(true);
     let boot_sync_terminfo = signal(true);
+    let boot_is_edit = signal(false);
     let boot_error = signal(Option::<String>::None);
     let host_auth_info = signal(Option::<HostAuthInfo>::None);
     let last_queried_auth_alias = signal(Option::<String>::None);
@@ -402,6 +403,7 @@ pub fn SshshipApp() -> impl IntoElement {
             boot_note.set(String::new());
             boot_password.set(String::new());
             boot_setup_key.set(true);
+            boot_is_edit.set(false);
             chat_ref.blur();
             search_ref.blur();
             bridge().in_hosts_pane.store(false, Ordering::SeqCst);
@@ -425,6 +427,7 @@ pub fn SshshipApp() -> impl IntoElement {
             boot_proxy.set(h.proxy_jump.unwrap_or_default());
             boot_note.set(h.note.unwrap_or_default());
             boot_password.set(String::new());
+            boot_is_edit.set(true);
             chat_ref.blur();
             search_ref.blur();
             bridge().in_hosts_pane.store(false, Ordering::SeqCst);
@@ -505,6 +508,8 @@ pub fn SshshipApp() -> impl IntoElement {
                         }
                     }
                     WorkerEvent::BootstrapOpened(prefill) => {
+                        let exists = hosts.get().iter().any(|h| h.alias == prefill.alias);
+                        boot_is_edit.set(exists);
                         boot_alias.set(prefill.alias);
                         boot_hostname.set(prefill.hostname);
                         boot_port.set(prefill.port);
@@ -1683,11 +1688,29 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .justify_between()
                                             .child(
                                                 text(move || {
-                                                    tr(
-                                                        lang.get(),
-                                                        "🔑 New Host Secure Bootstrap (Keychain + Dedicated ed25519)",
-                                                        "🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）",
-                                                    )
+                                                    if boot_is_edit.get() {
+                                                        let alias = boot_alias.get();
+                                                        let label = if alias.trim().is_empty() {
+                                                            "host".to_string()
+                                                        } else {
+                                                            alias.trim().to_string()
+                                                        };
+                                                        match lang.get() {
+                                                            Lang::Zh => format!(
+                                                                "🔧 编辑主机与认证 · {label}（钥匙串 / 密钥 / 配置）"
+                                                            ),
+                                                            Lang::En => format!(
+                                                                "🔧 Edit Host & Auth · {label} (Keychain / Key / Config)"
+                                                            ),
+                                                        }
+                                                    } else {
+                                                        tr(
+                                                            lang.get(),
+                                                            "🔑 New Host Secure Bootstrap (Keychain + Dedicated ed25519)",
+                                                            "🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）",
+                                                        )
+                                                        .to_string()
+                                                    }
                                                 })
                                                 .text_color(move || theme().primary),
                                             )
@@ -1938,10 +1961,10 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         };
                                                         match lang.get() {
                                                             Lang::Zh => format!(
-                                                                "{mark} 生成独立 ed25519 密钥 (~/.config/sshship/keys/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
+                                                                "{mark} 生成/复用独立 ed25519 密钥 (~/.config/sshship/keys/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
                                                             ),
                                                             Lang::En => format!(
-                                                                "{mark} Generate dedicated ed25519 key (~/.config/sshship/keys/id_ed25519_{suffix}) & ssh-copy-id"
+                                                                "{mark} Generate/reuse dedicated ed25519 key (~/.config/sshship/keys/id_ed25519_{suffix}) & ssh-copy-id"
                                                             ),
                                                         }
                                                     })),
@@ -1987,11 +2010,19 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     })
                                                     .on_press(submit_bootstrap)
                                                     .child(text(move || {
-                                                        tr(
-                                                            lang.get(),
-                                                            "[Bootstrap & Save Config]",
-                                                            "[执行接入并写入配置]",
-                                                        )
+                                                        if boot_is_edit.get() {
+                                                            tr(
+                                                                lang.get(),
+                                                                "[Save Changes]",
+                                                                "[保存修改]",
+                                                            )
+                                                        } else {
+                                                            tr(
+                                                                lang.get(),
+                                                                "[Bootstrap & Save Config]",
+                                                                "[执行接入并写入配置]",
+                                                            )
+                                                        }
                                                     })),
                                             ),
                                     )
