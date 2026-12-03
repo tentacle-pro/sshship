@@ -9,8 +9,9 @@ pub mod safe_io;
 pub mod validator;
 
 pub use bootstrap::{
-    ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, copy_public_key_with_askpass,
-    ensure_ed25519_key, resolve_auth_strategy, sanitize_alias_for_key, sync_terminfo,
+    ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, PermissionIssue,
+    audit_startup_permissions, copy_public_key_with_askpass, ensure_ed25519_key,
+    resolve_auth_strategy, sanitize_alias_for_key, sshship_keys_dir, sync_terminfo,
 };
 pub use cst::{Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MatchBlock};
 pub use diff::unified_diff;
@@ -190,5 +191,36 @@ Host *
             "root@119.45.214.115:22022"
         );
         assert_eq!(sanitize_alias_for_key("prod web/01"), "prod_web_01");
+    }
+
+    #[test]
+    fn startup_permission_audit_detects_and_fixes_sshship_files() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let base = std::env::temp_dir().join(format!("sshship-perm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let app_dir = base.join("sshship");
+            let keys_dir = app_dir.join("keys");
+            std::fs::create_dir_all(&keys_dir).unwrap();
+
+            let key_file = keys_dir.join("id_ed25519_demo");
+            std::fs::write(&key_file, "dummy").unwrap();
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let ssh_cfg = base.join("ssh_config");
+            std::fs::write(&ssh_cfg, "Host demo\n").unwrap();
+            std::fs::set_permissions(&ssh_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let issues = audit_startup_permissions(&ssh_cfg, &app_dir, &[]);
+            assert!(issues.iter().any(|i| i.path == key_file && i.auto_fixed));
+            assert!(issues.iter().any(|i| i.path == ssh_cfg && !i.auto_fixed));
+
+            let fixed_mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(fixed_mode, 0o600);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

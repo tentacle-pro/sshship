@@ -14,7 +14,8 @@ A **local-first**, pure Rust TUI for searching, connecting, and AI-assisted main
   - Every AI change goes through **Unified Diff preview → `ssh -G -F` real OpenSSH validation → explicit confirmation (`Ctrl+Y`) → timestamped `0600` backup + atomic write**.
 - **macOS Keychain & New Host Bootstrap**:
   - 3-tier auth priority: **Private Key → macOS Keychain (`security-framework`, `SSH_ASKPASS`) → Interactive Prompt**.
-  - Per-host dedicated `ed25519` key generation (`~/.ssh/id_ed25519_<alias>`), `ssh-copy-id`, and masked password wizard (`n` / `Ctrl+B`, or AI-prefilled — passwords never enter the AI chat context).
+  - Per-host dedicated `ed25519` key generation stored cleanly under `~/.config/sshship/keys/id_ed25519_<alias>` (keeping `~/.ssh/` clutter-free), `ssh-copy-id`, and masked password wizard (`n` / `Ctrl+B`, or AI-prefilled — passwords never enter the AI chat context).
+  - Automatic startup permission audit on `~/.ssh/`, `~/.ssh/config`, `~/.config/sshship/**`, and referenced private keys.
 - **Ghostty Terminfo Sync**: One-click `[Sync Terminfo]` (`infocmp -x $TERM | ssh ... -- tic -x -`) to eliminate `xterm-ghostty: unknown terminal type` warnings on Ubuntu/Linux hosts.
 - **Bilingual TUI (`EN` / `中`)**: Automatically detects `LANG=zh_CN*` for Chinese or defaults to English; toggle anytime via `[EN/中]` in the footer or `Ctrl+L`.
 
@@ -90,17 +91,18 @@ base_url = "http://127.0.0.1:8000/v1"
 
 ## Migration to Another Mac
 
-Copy these three items to your new machine:
+Copy just these two items to your new machine:
 1. `~/.ssh/config`
-2. Your private/public key pairs under `~/.ssh/` (e.g. `id_ed25519_*` and `*.pub`)
-3. `~/.config/sshship/config.toml`
+2. `~/.config/sshship/` (contains `config.toml` and all `sshship`-managed key pairs under `keys/`)
 
-Then restore strict OpenSSH permissions on the new machine:
+*(If you also have older manually created keys in `~/.ssh/`, copy those as well.)*
+
+Then restore strict OpenSSH permissions on the new machine (`sshship` also audits these on startup):
 
 ```bash
-chmod 700 ~/.ssh ~/.config/sshship
-chmod 600 ~/.ssh/config ~/.ssh/id_* ~/.config/sshship/config.toml
-chmod 644 ~/.ssh/*.pub
+chmod 700 ~/.ssh ~/.config/sshship ~/.config/sshship/keys
+chmod 600 ~/.ssh/config ~/.config/sshship/config.toml ~/.config/sshship/keys/*
+chmod 644 ~/.config/sshship/keys/*.pub
 ```
 
 > **Note**: Passwords stored in macOS Keychain (`sshship.ssh.password`) stay local unless synced via iCloud Keychain. Hosts already configured with dedicated keys work seamlessly; password-only hosts will simply prompt once on first connect.

@@ -69,7 +69,7 @@ AI 助手的工作流：
   - MVP 写入范围：先简单处理，AI 新增与修改默认直接操作主文件 `~/.ssh/config`，不做多文件 `Include` 自动分组（后续版本再迭代）。
   - 认证与密钥策略（Phase 3.5）：
     - 认证优先级：`私钥文件` → `macOS Keychain`（原生 `security-framework` Crate，Service `sshship.ssh.password`，Account `<user>@<hostname>:<port>`，借助 OpenSSH 原生 `SSH_ASKPASS` 传密）→ `终端交互输入`。
-    - 密钥策略：默认每台新主机生成**独立 ed25519 密钥**（`~/.ssh/id_ed25519_<alias>`），方便按主机切分移交运维人员。
+    - 密钥策略：默认每台新主机生成**独立 ed25519 密钥**并统一存放在 `~/.config/sshship/keys/id_ed25519_<alias>`（不污染 `~/.ssh/`，方便按主机切分与整体迁移），启动时自动校验权限合规性。
     - 安全红线：明文密码**绝不进入 AI 对话上下文**；AI 仅负责预填主机参数并唤起 TUI 掩码密码弹窗。
 - **待确认**：
   - AI 对话历史是否需要本地持久化（仅内存会话 vs 写入本地状态目录 `~/.local/state/sshship/`）。

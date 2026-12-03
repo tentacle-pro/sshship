@@ -7,7 +7,7 @@ use std::thread;
 
 use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient};
 use ssh_config_core::{
-    ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, check_permissions,
+    ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, audit_startup_permissions,
     copy_public_key_with_askpass, delete_password, ensure_ed25519_key, inspect_effective_config,
     keychain_account, list_backups, restore_backup, set_password, sync_terminfo,
     write_config_safely,
@@ -128,7 +128,11 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
     }
 
     let initial_content = read_config_or_empty(&opts.config_path);
-    emit_config_snapshot(&opts.config_path, &initial_content, &evt_tx);
+    let app_cfg_dir = opts
+        .app_config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    emit_config_snapshot(&opts.config_path, app_cfg_dir, &initial_content, &evt_tx);
 
     let mut providers = opts.providers.clone();
     let mut active_idx = opts.active_provider_idx;
@@ -270,7 +274,11 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
             WorkerCmd::ReloadConfig => {
                 let content = read_config_or_empty(&opts.config_path);
                 session.sync_config_content(content.clone());
-                emit_config_snapshot(&opts.config_path, &content, &evt_tx);
+                let app_cfg_dir = opts
+                    .app_config_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."));
+                emit_config_snapshot(&opts.config_path, app_cfg_dir, &content, &evt_tx);
                 let _ = evt_tx.send(WorkerEvent::SystemLog(
                     t("Reloaded SSH config from disk.", "已重新加载配置文件。").to_string(),
                 ));
@@ -393,7 +401,11 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                         Ok(()) => {
                             let content = read_config_or_empty(&opts.config_path);
                             session.sync_config_content(content.clone());
-                            emit_config_snapshot(&opts.config_path, &content, &evt_tx);
+                            let app_cfg_dir = opts
+                                .app_config_path
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."));
+                            emit_config_snapshot(&opts.config_path, app_cfg_dir, &content, &evt_tx);
                             let msg = match current_lang() {
                                 Lang::Zh => format!("已回滚至备份：{}", latest.display()),
                                 Lang::En => format!("Rolled back to backup: {}", latest.display()),
@@ -683,7 +695,11 @@ fn run_host_bootstrap(
     match write_config_safely(&opts.config_path, &opts.backup_dir, &next_content, req.alias.trim()) {
         Ok(receipt) => {
             session.sync_config_content(next_content.clone());
-            emit_config_snapshot(&opts.config_path, &next_content, evt_tx);
+            let app_cfg_dir = opts
+                .app_config_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            emit_config_snapshot(&opts.config_path, app_cfg_dir, &next_content, evt_tx);
             let msg = match (receipt.backup_path, current_lang()) {
                 (Some(p), Lang::Zh) => {
                     format!("主机 `{}` 接入完成并已写入配置（备份：{}）", req.alias, p.display())
@@ -730,7 +746,12 @@ fn read_config_or_empty(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-fn emit_config_snapshot(path: &PathBuf, content: &str, evt_tx: &Sender<WorkerEvent>) {
+fn emit_config_snapshot(
+    path: &PathBuf,
+    app_cfg_dir: &Path,
+    content: &str,
+    evt_tx: &Sender<WorkerEvent>,
+) {
     let doc = ConfigDocument::parse(content);
     let hosts = doc.list_hosts();
     let audit_lines = doc
@@ -738,7 +759,56 @@ fn emit_config_snapshot(path: &PathBuf, content: &str, evt_tx: &Sender<WorkerEve
         .into_iter()
         .map(|w| format!("⚠ [{}] {}", w.code, w.message))
         .collect();
-    let perm_warning = check_permissions(path);
+
+    let id_files: Vec<String> = hosts
+        .iter()
+        .flat_map(|h| h.identity_files.iter().cloned())
+        .collect();
+    let perm_issues = audit_startup_permissions(path, app_cfg_dir, &id_files);
+    let perm_warning = if perm_issues.is_empty() {
+        None
+    } else {
+        let lines: Vec<String> = perm_issues
+            .into_iter()
+            .map(|issue| {
+                if issue.auto_fixed {
+                    match current_lang() {
+                        Lang::Zh => format!(
+                            "{} 权限过宽 ({:04o})，已自动收紧为 {:04o}",
+                            issue.path.display(),
+                            issue.actual_mode,
+                            issue.expected_mode
+                        ),
+                        Lang::En => format!(
+                            "{} had loose perms ({:04o}); auto-fixed to {:04o}",
+                            issue.path.display(),
+                            issue.actual_mode,
+                            issue.expected_mode
+                        ),
+                    }
+                } else {
+                    match current_lang() {
+                        Lang::Zh => format!(
+                            "{} 权限为 {:04o}，请执行 `chmod {:o} {}`",
+                            issue.path.display(),
+                            issue.actual_mode,
+                            issue.expected_mode,
+                            issue.path.display()
+                        ),
+                        Lang::En => format!(
+                            "{} has perms {:04o}; run `chmod {:o} {}`",
+                            issue.path.display(),
+                            issue.actual_mode,
+                            issue.expected_mode,
+                            issue.path.display()
+                        ),
+                    }
+                }
+            })
+            .collect();
+        Some(lines.join("\n  "))
+    };
+
     let _ = evt_tx.send(WorkerEvent::ConfigLoaded {
         hosts,
         raw_content: content.to_string(),

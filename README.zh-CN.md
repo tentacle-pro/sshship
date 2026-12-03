@@ -14,7 +14,8 @@
   - 所有 AI 修改必须经过 **Unified Diff 预览 → `ssh -G -F` 真实校验 → 用户显式确认（`Ctrl+Y`）→ `0600` 时间戳备份 + 原子写回**，支持一键回滚。
 - **macOS 原生钥匙串与新主机安全接入向导**：
   - 三级认证优先级：**本地私钥文件 → macOS 钥匙串（`security-framework` + `SSH_ASKPASS`）→ 终端交互输入**。
-  - 按主机生成独立 `ed25519` 密钥（`~/.ssh/id_ed25519_<alias>`）、`ssh-copy-id` 部署公钥与掩码密码弹窗（`n` / `Ctrl+B`，或由 AI 预填唤起——**明文密码绝不进入 AI 上下文**）。
+  - 按主机生成独立 `ed25519` 密钥并统一收纳在 `~/.config/sshship/keys/id_ed25519_<alias>`（不污染 `~/.ssh/`）、`ssh-copy-id` 部署公钥与掩码密码弹窗（`n` / `Ctrl+B`，或由 AI 预填唤起——**明文密码绝不进入 AI 上下文**）。
+  - 启动时自动对 `~/.ssh/`、`~/.ssh/config`、`~/.config/sshship/**` 及配置中引用的私钥文件做读写权限合规检查。
 - **Ghostty Terminfo 一键同步**：内置 `[同步 Terminfo]`（`infocmp -x $TERM | ssh ... -- tic -x -`），一键消除登录 Ubuntu/Linux 主机时的 `xterm-ghostty` 终端警告。
 - **中英文双语界面**：启动时自动识别 `LANG=zh_CN*` 切换中文，其余默认英文；也可随时点击底栏 `[中/EN]` 或按 `Ctrl+L` 即时切换。
 
@@ -90,17 +91,18 @@ base_url = "http://127.0.0.1:8000/v1"
 
 ## 迁移到新电脑
 
-将以下三项复制到新电脑即可完成迁移：
+只需将以下两项复制到新电脑即可“一窝端走”：
 1. `~/.ssh/config`
-2. `~/.ssh/` 下的公私钥文件（如 `id_ed25519_*` 和 `*.pub`）
-3. `~/.config/sshship/config.toml`
+2. 整个 `~/.config/sshship/` 目录（包含 `config.toml` 与 `keys/` 下所有由 `sshship` 管理的公私钥对）
 
-复制到新电脑后，执行以下命令修复 OpenSSH 权限要求：
+*(若 `~/.ssh/` 下还有早年手工创建的其他私钥，一并带上即可。)*
+
+复制到新电脑后，执行以下命令修复权限（`sshship` 启动时也会自动检查合规性）：
 
 ```bash
-chmod 700 ~/.ssh ~/.config/sshship
-chmod 600 ~/.ssh/config ~/.ssh/id_* ~/.config/sshship/config.toml
-chmod 644 ~/.ssh/*.pub
+chmod 700 ~/.ssh ~/.config/sshship ~/.config/sshship/keys
+chmod 600 ~/.ssh/config ~/.config/sshship/config.toml ~/.config/sshship/keys/*
+chmod 644 ~/.config/sshship/keys/*.pub
 ```
 
 > **提示**：保存在 macOS 本地钥匙串（`sshship.ssh.password`）中的密码不会随文件迁移（除非开启了 iCloud 钥匙串同步）。已部署独立密钥的主机可直接使用；仅靠密码登录的主机在新电脑首次连接时会提示输入一次密码。

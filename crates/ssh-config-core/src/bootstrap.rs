@@ -116,20 +116,31 @@ pub fn sanitize_alias_for_key(alias: &str) -> String {
     }
 }
 
-/// Ensure a dedicated per-host ed25519 key exists at `~/.ssh/id_ed25519_<alias>`.
+/// Directory for `sshship`-managed per-host key pairs (`~/.config/sshship/keys`).
+pub fn sshship_keys_dir() -> PathBuf {
+    let config_root = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| expand_tilde("~/.config"));
+    config_root.join("sshship").join("keys")
+}
+
+/// Ensure a dedicated per-host ed25519 key exists at `~/.config/sshship/keys/id_ed25519_<alias>`.
 /// Never overwrites an existing key file.
 pub fn ensure_ed25519_key(alias: &str) -> Result<KeyGenOutcome, BootstrapError> {
-    let ssh_dir = expand_tilde("~/.ssh");
-    fs::create_dir_all(&ssh_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
+    let keys_dir = sshship_keys_dir();
+    if let Some(parent) = keys_dir.parent() {
+        fs::create_dir_all(parent)?;
+        set_mode(parent, 0o700);
     }
+    fs::create_dir_all(&keys_dir)?;
+    set_mode(&keys_dir, 0o700);
 
     let safe_name = sanitize_alias_for_key(alias);
-    let key_path = ssh_dir.join(format!("id_ed25519_{safe_name}"));
+    let key_path = keys_dir.join(format!("id_ed25519_{safe_name}"));
     if key_path.exists() {
+        set_mode(&key_path, 0o600);
         return Ok(KeyGenOutcome::Reused(key_path));
     }
 
@@ -149,7 +160,113 @@ pub fn ensure_ed25519_key(alias: &str) -> Result<KeyGenOutcome, BootstrapError> 
         return Err(BootstrapError::KeyGenFailed(stderr));
     }
 
+    set_mode(&key_path, 0o600);
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    if pub_path.exists() {
+        set_mode(&pub_path, 0o644);
+    }
+
     Ok(KeyGenOutcome::Created(key_path))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionIssue {
+    pub path: PathBuf,
+    pub actual_mode: u32,
+    pub expected_mode: u32,
+    pub auto_fixed: bool,
+}
+
+/// Audit Unix permissions on `~/.ssh/config`, `~/.ssh/`, `~/.config/sshship/**`,
+/// and all referenced `IdentityFile` private keys.
+/// Automatically tightens permissions under `sshship`'s own config/keys directory.
+pub fn audit_startup_permissions(
+    ssh_config_path: &Path,
+    app_config_dir: &Path,
+    identity_files: &[String],
+) -> Vec<PermissionIssue> {
+    let mut issues = Vec::new();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let check_readonly = |path: &Path, expected: u32, out: &mut Vec<PermissionIssue>| {
+            if let Ok(meta) = fs::metadata(path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    out.push(PermissionIssue {
+                        path: path.to_path_buf(),
+                        actual_mode: mode,
+                        expected_mode: expected,
+                        auto_fixed: false,
+                    });
+                }
+            }
+        };
+
+        let check_and_fix = |path: &Path, expected: u32, out: &mut Vec<PermissionIssue>| {
+            if let Ok(meta) = fs::metadata(path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    let fixed = fs::set_permissions(path, fs::Permissions::from_mode(expected)).is_ok();
+                    out.push(PermissionIssue {
+                        path: path.to_path_buf(),
+                        actual_mode: mode,
+                        expected_mode: expected,
+                        auto_fixed: fixed,
+                    });
+                }
+            }
+        };
+
+        // 1. ~/.ssh directory & ~/.ssh/config
+        if let Some(ssh_dir) = ssh_config_path.parent() {
+            check_readonly(ssh_dir, 0o700, &mut issues);
+        }
+        check_readonly(ssh_config_path, 0o600, &mut issues);
+
+        // 2. ~/.config/sshship, config.toml, and keys/
+        check_and_fix(app_config_dir, 0o700, &mut issues);
+        check_and_fix(&app_config_dir.join("config.toml"), 0o600, &mut issues);
+
+        let keys_dir = app_config_dir.join("keys");
+        check_and_fix(&keys_dir, 0o700, &mut issues);
+        if let Ok(entries) = fs::read_dir(&keys_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) != Some("pub") {
+                    check_and_fix(&p, 0o600, &mut issues);
+                }
+            }
+        }
+
+        // 3. Any IdentityFile referenced in ssh_config (excluding .pub pointers)
+        for raw in identity_files {
+            let expanded = expand_tilde(raw);
+            if expanded.is_file()
+                && expanded.extension().and_then(|e| e.to_str()) != Some("pub")
+                && !expanded.starts_with(&keys_dir)
+            {
+                check_readonly(&expanded, 0o600, &mut issues);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = (ssh_config_path, app_config_dir, identity_files);
+
+    issues
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 /// Deploy `<private_key>.pub` to `<user>@<hostname>:<port>` via `ssh-copy-id`,

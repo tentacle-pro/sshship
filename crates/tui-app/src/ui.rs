@@ -1538,10 +1538,10 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         };
                                                         match lang.get() {
                                                             Lang::Zh => format!(
-                                                                "{mark} 生成独立 ed25519 密钥 (~/.ssh/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
+                                                                "{mark} 生成独立 ed25519 密钥 (~/.config/sshship/keys/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
                                                             ),
                                                             Lang::En => format!(
-                                                                "{mark} Generate dedicated ed25519 key (~/.ssh/id_ed25519_{suffix}) & ssh-copy-id"
+                                                                "{mark} Generate dedicated ed25519 key (~/.config/sshship/keys/id_ed25519_{suffix}) & ssh-copy-id"
                                                             ),
                                                         }
                                                     })),
