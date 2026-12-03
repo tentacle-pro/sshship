@@ -23,7 +23,7 @@ use ssh_agent_core::ChangeProposal;
 use ssh_config_core::{ConfigDocument, HostSummary};
 
 use crate::config::ProviderProfile;
-use crate::i18n::{Lang, tr};
+use crate::i18n::{Lang, set_current_lang, tr};
 use crate::worker::{BootstrapRequest, WorkerCmd, WorkerEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +108,7 @@ pub fn bridge() -> &'static AppBridge {
             active_provider: "lm-studio".to_string(),
             connected: false,
             models: Vec::new(),
-            active_model: "未连接".to_string(),
+            active_model: tr(Lang::from_env(), "Disconnected", "未连接").to_string(),
             entries: Vec::new(),
             next_entry_id: 1,
             proposal: None,
@@ -439,7 +439,10 @@ pub fn SshshipApp() -> impl IntoElement {
                         hosts.set(list);
                         raw_config.set(raw_content);
                         if let Some(pw) = perm_warning {
-                            push_entry(ChatEntryKind::Error, format!("权限提示: {pw}"));
+                            push_entry(
+                                ChatEntryKind::Error,
+                                format!("{}: {pw}", tr(lang.get(), "Permission", "权限提示")),
+                            );
                         }
                         for line in audit_lines {
                             push_entry(ChatEntryKind::Error, line);
@@ -532,7 +535,12 @@ pub fn SshshipApp() -> impl IntoElement {
         } else {
             push_entry(
                 ChatEntryKind::System,
-                "请先在左侧选择一个具体的 Host 再直连。".to_string(),
+                tr(
+                    lang.get(),
+                    "Select a specific host on the left before connecting.",
+                    "请先在左侧选择一个具体的 Host 再直连。",
+                )
+                .to_string(),
             );
         }
     };
@@ -541,7 +549,15 @@ pub fn SshshipApp() -> impl IntoElement {
         if let Some(alias) = selected_alias.get() {
             send_cmd(WorkerCmd::InspectHost(alias));
         } else {
-            push_entry(ChatEntryKind::System, "请先在左侧选择一个 Host。".to_string());
+            push_entry(
+                ChatEntryKind::System,
+                tr(
+                    lang.get(),
+                    "Select a host on the left first.",
+                    "请先在左侧选择一个 Host。",
+                )
+                .to_string(),
+            );
         }
     };
 
@@ -549,7 +565,15 @@ pub fn SshshipApp() -> impl IntoElement {
         if let Some(alias) = selected_alias.get() {
             send_cmd(WorkerCmd::SyncTerminfo(alias));
         } else {
-            push_entry(ChatEntryKind::System, "请先在左侧选择一个 Host。".to_string());
+            push_entry(
+                ChatEntryKind::System,
+                tr(
+                    lang.get(),
+                    "Select a host on the left first.",
+                    "请先在左侧选择一个 Host。",
+                )
+                .to_string(),
+            );
         }
     };
 
@@ -583,7 +607,12 @@ pub fn SshshipApp() -> impl IntoElement {
         if name.is_empty() || base_url.is_empty() {
             push_entry(
                 ChatEntryKind::Error,
-                "后端名称和 Base URL 不能为空。".to_string(),
+                tr(
+                    lang.get(),
+                    "Provider name and Base URL cannot be empty.",
+                    "后端名称和 Base URL 不能为空。",
+                )
+                .to_string(),
             );
             return;
         }
@@ -629,7 +658,12 @@ pub fn SshshipApp() -> impl IntoElement {
         if alias.is_empty() || hostname.is_empty() || user.is_empty() {
             push_entry(
                 ChatEntryKind::Error,
-                "接入新主机失败：Alias、HostName 和 User 不能为空。".to_string(),
+                tr(
+                    lang.get(),
+                    "Bootstrap failed: Alias, HostName, and User are required.",
+                    "接入新主机失败：Alias、HostName 和 User 不能为空。",
+                )
+                .to_string(),
             );
             return;
         }
@@ -669,7 +703,11 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
     on_key("ctrl+p", move |_| toggle_settings());
     on_key("ctrl+b", move |_| toggle_bootstrap());
-    on_key("ctrl+l", move |_| lang.update(|l| *l = l.toggle()));
+    on_key("ctrl+l", move |_| {
+        let next = lang.get().toggle();
+        set_current_lang(next);
+        lang.set(next);
+    });
 
     // Tab switches between Hosts list and Chat input
     on_key("tab", move |_| match active_pane.get() {
@@ -874,7 +912,14 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 .element_ref(&search_ref)
                                                 .flex_1()
                                                 .value(move || filter_query.get())
-                                                .placeholder("搜索主机别名 / IP...")
+                                                .placeholder(move || {
+                                                    tr(
+                                                        lang.get(),
+                                                        "Filter alias / IP...",
+                                                        "搜索主机别名 / IP...",
+                                                    )
+                                                    .to_string()
+                                                })
                                                 .submit_behavior(SubmitBehavior::BlurAndSubmit)
                                                 .on_change(move |s: &str| {
                                                     filter_query.set(s.to_owned());
@@ -978,8 +1023,14 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .flex_row()
                                             .justify_between()
                                             .child(
-                                                text("⚙ OpenAI 兼容模型后端配置")
-                                                    .text_color(move || theme().primary),
+                                                text(move || {
+                                                    tr(
+                                                        lang.get(),
+                                                        "⚙ OpenAI-Compatible Provider Settings",
+                                                        "⚙ OpenAI 兼容模型后端配置",
+                                                    )
+                                                })
+                                                .text_color(move || theme().primary),
                                             )
                                             .child(
                                                 view()
@@ -989,12 +1040,23 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         theme().secondary_foreground
                                                     })
                                                     .on_press(focus_chat)
-                                                    .child(text("[返回对话 Esc]")),
+                                                    .child(text(move || {
+                                                        tr(lang.get(), "[Back Esc]", "[返回对话 Esc]")
+                                                    })),
                                             ),
                                     )
                                     .child(
-                                        text(format!("配置文件位置（0600 权限）：{cfg_path_str}"))
-                                            .text_color(move || theme().muted_foreground),
+                                        text(move || {
+                                            format!(
+                                                "{}{cfg_path_str}",
+                                                tr(
+                                                    lang.get(),
+                                                    "Config file (0600 perms): ",
+                                                    "配置文件位置（0600 权限）："
+                                                )
+                                            )
+                                        })
+                                        .text_color(move || theme().muted_foreground),
                                     )
                                     .child(
                                         scroll().flex_1().child(
@@ -1059,7 +1121,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                 ),
                                                                             );
                                                                         })
-                                                                        .child(text("[启用]")),
+                                                                        .child(text(move || {
+                                                                            tr(
+                                                                                lang.get(),
+                                                                                "[Use]",
+                                                                                "[启用]",
+                                                                            )
+                                                                        })),
                                                                 )
                                                                 .child(
                                                                     view()
@@ -1086,7 +1154,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                 );
                                                                             }
                                                                         })
-                                                                        .child(text("[删除]")),
+                                                                        .child(text(move || {
+                                                                            tr(
+                                                                                lang.get(),
+                                                                                "[Del]",
+                                                                                "[删除]",
+                                                                            )
+                                                                        })),
                                                                 ),
                                                         )
                                                 },
@@ -1102,21 +1176,34 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .border_color(move || theme().border)
                                             .pt_1()
                                             .child(
-                                                text("新增 / 覆盖后端（同名覆盖）：")
-                                                    .text_color(move || theme().primary),
+                                                text(move || {
+                                                    tr(
+                                                        lang.get(),
+                                                        "Add / Update Provider (same name overwrites):",
+                                                        "新增 / 覆盖后端（同名覆盖）：",
+                                                    )
+                                                })
+                                                .text_color(move || theme().primary),
                                             )
                                             .child(
                                                 view()
                                                     .flex_row()
                                                     .gap_1()
-                                                    .child(text("名称: "))
+                                                    .child(text(move || {
+                                                        tr(lang.get(), "Name : ", "名称: ")
+                                                    }))
                                                     .child(
                                                         input()
                                                             .flex_1()
                                                             .value(move || form_name.get())
-                                                            .placeholder(
-                                                                "如 lm-studio / llama-cpp / omlx",
-                                                            )
+                                                            .placeholder(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "e.g. lm-studio / llama-cpp / omlx",
+                                                                    "如 lm-studio / llama-cpp / omlx",
+                                                                )
+                                                                .to_string()
+                                                            })
                                                             .on_change(move |s: &str| {
                                                                 form_name.set(s.to_owned())
                                                             }),
@@ -1126,7 +1213,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 view()
                                                     .flex_row()
                                                     .gap_1()
-                                                    .child(text("URL : "))
+                                                    .child(text("URL  : "))
                                                     .child(
                                                         input()
                                                             .flex_1()
@@ -1143,12 +1230,19 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 view()
                                                     .flex_row()
                                                     .gap_1()
-                                                    .child(text("Key : "))
+                                                    .child(text("Key  : "))
                                                     .child(
                                                         input()
                                                             .flex_1()
                                                             .value(move || form_key.get())
-                                                            .placeholder("API Key（可选，留空不鉴权）")
+                                                            .placeholder(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "API Key (optional)",
+                                                                    "API Key（可选，留空不鉴权）",
+                                                                )
+                                                                .to_string()
+                                                            })
                                                             .on_change(move |s: &str| {
                                                                 form_key.set(s.to_owned())
                                                             }),
@@ -1158,12 +1252,21 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 view()
                                                     .flex_row()
                                                     .gap_1()
-                                                    .child(text("模型: "))
+                                                    .child(text(move || {
+                                                        tr(lang.get(), "Model: ", "模型: ")
+                                                    }))
                                                     .child(
                                                         input()
                                                             .flex_1()
                                                             .value(move || form_model.get())
-                                                            .placeholder("默认模型 ID（可选，自动发现）")
+                                                            .placeholder(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "Default model ID (optional, auto-detected)",
+                                                                    "默认模型 ID（可选，自动发现）",
+                                                                )
+                                                                .to_string()
+                                                            })
                                                             .on_change(move |s: &str| {
                                                                 form_model.set(s.to_owned())
                                                             }),
@@ -1181,7 +1284,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                 theme().primary_foreground
                                                             })
                                                             .on_press(submit_new_provider)
-                                                            .child(text("[保存并连接]")),
+                                                            .child(text(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "[Save & Connect]",
+                                                                    "[保存并连接]",
+                                                                )
+                                                            })),
                                                     ),
                                             ),
                                     )
@@ -1200,8 +1309,14 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .flex_row()
                                             .justify_between()
                                             .child(
-                                                text("🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）")
-                                                    .text_color(move || theme().primary),
+                                                text(move || {
+                                                    tr(
+                                                        lang.get(),
+                                                        "🔑 New Host Secure Bootstrap (Keychain + Dedicated ed25519)",
+                                                        "🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）",
+                                                    )
+                                                })
+                                                .text_color(move || theme().primary),
                                             )
                                             .child(
                                                 view()
@@ -1211,23 +1326,40 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         theme().secondary_foreground
                                                     })
                                                     .on_press(focus_chat)
-                                                    .child(text("[返回 Esc]")),
+                                                    .child(text(move || {
+                                                        tr(lang.get(), "[Back Esc]", "[返回 Esc]")
+                                                    })),
                                             ),
                                     )
                                     .child(
-                                        text("安全红线：此处输入的密码仅本地写入 macOS 钥匙串并通过 SSH_ASKPASS 传密，绝不进入 AI 对话上下文。")
-                                            .text_color(move || theme().muted_foreground),
+                                        text(move || {
+                                            tr(
+                                                lang.get(),
+                                                "Security: Password is stored locally in macOS Keychain via SSH_ASKPASS and never enters AI context.",
+                                                "安全红线：此处输入的密码仅本地写入 macOS 钥匙串并通过 SSH_ASKPASS 传密，绝不进入 AI 对话上下文。",
+                                            )
+                                        })
+                                        .text_color(move || theme().muted_foreground),
                                     )
                                     .child(
                                         view()
                                             .flex_row()
                                             .gap_1()
-                                            .child(text("别名 Alias : "))
+                                            .child(text(move || {
+                                                tr(lang.get(), "Alias    : ", "别名 Alias : ")
+                                            }))
                                             .child(
                                                 input()
                                                     .flex_1()
                                                     .value(move || boot_alias.get())
-                                                    .placeholder("如 prod-web")
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "e.g. prod-web",
+                                                            "如 prod-web",
+                                                        )
+                                                        .to_string()
+                                                    })
                                                     .on_change(move |s: &str| {
                                                         boot_alias.set(s.to_owned())
                                                     }),
@@ -1237,12 +1369,21 @@ pub fn SshshipApp() -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .gap_1()
-                                            .child(text("地址 Host  : "))
+                                            .child(text(move || {
+                                                tr(lang.get(), "HostName : ", "地址 Host  : ")
+                                            }))
                                             .child(
                                                 input()
                                                     .flex_1()
                                                     .value(move || boot_hostname.get())
-                                                    .placeholder("IP 或域名，如 10.0.1.30")
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "IP or domain, e.g. 10.0.1.30",
+                                                            "IP 或域名，如 10.0.1.30",
+                                                        )
+                                                        .to_string()
+                                                    })
                                                     .on_change(move |s: &str| {
                                                         boot_hostname.set(s.to_owned())
                                                     }),
@@ -1252,7 +1393,9 @@ pub fn SshshipApp() -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .gap_1()
-                                            .child(text("端口 Port  : "))
+                                            .child(text(move || {
+                                                tr(lang.get(), "Port     : ", "端口 Port  : ")
+                                            }))
                                             .child(
                                                 input()
                                                     .flex_1()
@@ -1267,12 +1410,21 @@ pub fn SshshipApp() -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .gap_1()
-                                            .child(text("用户 User  : "))
+                                            .child(text(move || {
+                                                tr(lang.get(), "User     : ", "用户 User  : ")
+                                            }))
                                             .child(
                                                 input()
                                                     .flex_1()
                                                     .value(move || boot_user.get())
-                                                    .placeholder("如 root / deploy")
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "e.g. root / deploy",
+                                                            "如 root / deploy",
+                                                        )
+                                                        .to_string()
+                                                    })
                                                     .on_change(move |s: &str| {
                                                         boot_user.set(s.to_owned())
                                                     }),
@@ -1282,12 +1434,21 @@ pub fn SshshipApp() -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .gap_1()
-                                            .child(text("跳板 Jump  : "))
+                                            .child(text(move || {
+                                                tr(lang.get(), "JumpHost : ", "跳板 Jump  : ")
+                                            }))
                                             .child(
                                                 input()
                                                     .flex_1()
                                                     .value(move || boot_proxy.get())
-                                                    .placeholder("可选 ProxyJump 别名，留空直连")
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "Optional ProxyJump alias",
+                                                            "可选 ProxyJump 别名，留空直连",
+                                                        )
+                                                        .to_string()
+                                                    })
                                                     .on_change(move |s: &str| {
                                                         boot_proxy.set(s.to_owned())
                                                     }),
@@ -1297,13 +1458,22 @@ pub fn SshshipApp() -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .gap_1()
-                                            .child(text("密码 Pass  : "))
+                                            .child(text(move || {
+                                                tr(lang.get(), "Password : ", "密码 Pass  : ")
+                                            }))
                                             .child(
                                                 input()
                                                     .flex_1()
                                                     .masked(true)
                                                     .value(move || boot_password.get())
-                                                    .placeholder("初始登录密码（掩码显示，绝不发给 AI）")
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "Initial SSH password (masked, never sent to AI)",
+                                                            "初始登录密码（掩码显示，绝不发给 AI）",
+                                                        )
+                                                        .to_string()
+                                                    })
                                                     .on_change(move |s: &str| {
                                                         boot_password.set(s.to_owned())
                                                     }),
@@ -1327,7 +1497,12 @@ pub fn SshshipApp() -> impl IntoElement {
                                                             "☐"
                                                         };
                                                         format!(
-                                                            "{mark} 密码存入 macOS 钥匙串 (sshship.ssh.password)"
+                                                            "{mark} {}",
+                                                            tr(
+                                                                lang.get(),
+                                                                "Save password to macOS Keychain (sshship.ssh.password)",
+                                                                "密码存入 macOS 钥匙串 (sshship.ssh.password)"
+                                                            )
                                                         )
                                                     })),
                                             )
@@ -1348,9 +1523,14 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         } else {
                                                             alias.trim()
                                                         };
-                                                        format!(
-                                                            "{mark} 生成独立 ed25519 密钥 (~/.ssh/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
-                                                        )
+                                                        match lang.get() {
+                                                            Lang::Zh => format!(
+                                                                "{mark} 生成独立 ed25519 密钥 (~/.ssh/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
+                                                            ),
+                                                            Lang::En => format!(
+                                                                "{mark} Generate dedicated ed25519 key (~/.ssh/id_ed25519_{suffix}) & ssh-copy-id"
+                                                            ),
+                                                        }
                                                     })),
                                             )
                                             .child(
@@ -1369,9 +1549,14 @@ pub fn SshshipApp() -> impl IntoElement {
                                                             .unwrap_or_else(|_| {
                                                                 "xterm-ghostty".to_string()
                                                             });
-                                                        format!(
-                                                            "{mark} 同步本地终端 Terminfo ({term}) 到远端 ~/.terminfo"
-                                                        )
+                                                        match lang.get() {
+                                                            Lang::Zh => format!(
+                                                                "{mark} 同步本地终端 Terminfo ({term}) 到远端 ~/.terminfo"
+                                                            ),
+                                                            Lang::En => format!(
+                                                                "{mark} Sync local Terminfo ({term}) to remote ~/.terminfo"
+                                                            ),
+                                                        }
                                                     })),
                                             ),
                                     )
@@ -1388,7 +1573,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         theme().primary_foreground
                                                     })
                                                     .on_press(submit_bootstrap)
-                                                    .child(text("[执行接入并写入配置]")),
+                                                    .child(text(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "[Bootstrap & Save Config]",
+                                                            "[执行接入并写入配置]",
+                                                        )
+                                                    })),
                                             ),
                                     )
                             },
@@ -1438,10 +1629,16 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                     .flex_1()
                                                                     .flex_col()
                                                                     .child(
-                                                                        text("你")
-                                                                            .text_color(move || {
-                                                                                theme().primary
-                                                                            }),
+                                                                        text(move || {
+                                                                            tr(
+                                                                                lang.get(),
+                                                                                "You",
+                                                                                "你",
+                                                                            )
+                                                                        })
+                                                                        .text_color(move || {
+                                                                            theme().primary
+                                                                        }),
                                                                     )
                                                                     .child(
                                                                         text(entry.text.clone())
@@ -1496,7 +1693,15 @@ pub fn SshshipApp() -> impl IntoElement {
                                             let ok = p.validation_ok;
                                             let diff_lines: Vec<(usize, String)> =
                                                 if p.unified_diff.trim().is_empty() {
-                                                    vec![(0, "(无文本差异)".to_string())]
+                                                    vec![(
+                                                        0,
+                                                        tr(
+                                                            lang.get(),
+                                                            "(no text diff)",
+                                                            "(无文本差异)",
+                                                        )
+                                                        .to_string(),
+                                                    )]
                                                 } else {
                                                     p.unified_diff
                                                         .lines()
@@ -1520,10 +1725,17 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     view()
                                                         .flex_row()
                                                         .justify_between()
-                                                        .child(text(format!(
-                                                            "待确认提案 · {}",
-                                                            p.summary
-                                                        )))
+                                                        .child(text(move || {
+                                                            format!(
+                                                                "{} · {}",
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "Pending Proposal",
+                                                                    "待确认提案"
+                                                                ),
+                                                                p.summary
+                                                            )
+                                                        }))
                                                         .child(
                                                             text(badge).text_color(move || {
                                                                 if ok {
@@ -1589,7 +1801,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                     theme().primary_foreground
                                                                 })
                                                                 .on_press(confirm_proposal)
-                                                                .child(text("[确认写入 Ctrl+Y]")),
+                                                                .child(text(move || {
+                                                                    tr(
+                                                                        lang.get(),
+                                                                        "[Confirm Ctrl+Y]",
+                                                                        "[确认写入 Ctrl+Y]",
+                                                                    )
+                                                                })),
                                                         )
                                                         .child(
                                                             view()
@@ -1599,7 +1817,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                     theme().secondary_foreground
                                                                 })
                                                                 .on_press(reject_proposal)
-                                                                .child(text("[拒绝 Ctrl+N]")),
+                                                                .child(text(move || {
+                                                                    tr(
+                                                                        lang.get(),
+                                                                        "[Reject Ctrl+N]",
+                                                                        "[拒绝 Ctrl+N]",
+                                                                    )
+                                                                })),
                                                         ),
                                                 )
                                         },
@@ -1679,7 +1903,12 @@ pub fn SshshipApp() -> impl IntoElement {
                         .child(
                             text(move || match selected_alias.get() {
                                 Some(alias) => format!("CONFIG · {alias}"),
-                                None => "CONFIG · 未选择主机".to_string(),
+                                None => tr(
+                                    lang.get(),
+                                    "CONFIG · No host selected",
+                                    "CONFIG · 未选择主机",
+                                )
+                                .to_string(),
                             })
                             .whitespace_nowrap()
                             .text_color(move || theme().primary),
@@ -1697,13 +1926,21 @@ pub fn SshshipApp() -> impl IntoElement {
                                     .child(
                                         text(move || {
                                             let Some(alias) = selected_alias.get() else {
-                                                return "在左侧选择主机以预览其配置段。".to_string();
+                                                return tr(
+                                                    lang.get(),
+                                                    "Select a host on the left to preview its config.",
+                                                    "在左侧选择主机以预览其配置段。",
+                                                )
+                                                .to_string();
                                             };
                                             let raw = raw_config.get();
                                             let blocks =
                                                 ConfigDocument::parse(&raw).get_host_blocks(&alias);
                                             if blocks.is_empty() {
-                                                format!("未找到 `{alias}` 的原始配置段。")
+                                                match lang.get() {
+                                                    Lang::Zh => format!("未找到 `{alias}` 的原始配置段。"),
+                                                    Lang::En => format!("No config block found for `{alias}`."),
+                                                }
                                             } else {
                                                 blocks.join("\n\n")
                                             }
@@ -1790,13 +2027,21 @@ pub fn SshshipApp() -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
-                        .gap_2()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            text("Ctrl+L").text_color(move || theme().muted_foreground),
+                        )
                         .child(
                             view()
                                 .px_1()
                                 .bg(move || theme().secondary)
                                 .text_color(move || theme().secondary_foreground)
-                                .on_press(move || lang.update(|l| *l = l.toggle()))
+                                .on_press(move || {
+                                    let next = lang.get().toggle();
+                                    set_current_lang(next);
+                                    lang.set(next);
+                                })
                                 .child(text(move || lang.get().toggle_label())),
                         )
                         .child(

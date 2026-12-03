@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use ssh_agent_core::DEFAULT_BASE_URL;
 
+use crate::i18n::t;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_provider_name")]
@@ -161,22 +163,36 @@ pub fn load_or_init_config() -> (PathBuf, AppConfig, Option<String>) {
             Err(e) => (
                 path,
                 AppConfig::default(),
-                Some(format!("解析 config.toml 失败，已回退默认配置: {e}")),
+                Some(format!(
+                    "{}: {e}",
+                    t(
+                        "Failed to parse config.toml, using defaults",
+                        "解析 config.toml 失败，已回退默认配置"
+                    )
+                )),
             ),
         },
         Err(e) => (
             path,
             AppConfig::default(),
-            Some(format!("读取 config.toml 失败，已回退默认配置: {e}")),
+            Some(format!(
+                "{}: {e}",
+                t(
+                    "Failed to read config.toml, using defaults",
+                    "读取 config.toml 失败，已回退默认配置"
+                )
+            )),
         ),
     }
 }
 
 /// Save `AppConfig` back to `~/.config/sshship/config.toml` atomically with `0600` permissions.
 pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
-    let serialized = toml::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let serialized = toml::to_string_pretty(cfg)
+        .map_err(|e| format!("{}: {e}", t("Failed to serialize config", "序列化配置失败")))?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("{}: {e}", t("Failed to create config dir", "创建配置目录失败")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -194,11 +210,13 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     }
     let mut f = opts
         .open(&tmp)
-        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("Failed to create temp config file", "创建临时配置文件失败")))?;
     f.write_all(serialized.as_bytes())
-        .map_err(|e| format!("写入配置失败: {e}"))?;
-    f.sync_all().map_err(|e| format!("刷盘失败: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("替换配置文件失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("Failed to write config", "写入配置失败")))?;
+    f.sync_all()
+        .map_err(|e| format!("{}: {e}", t("Failed to sync config file", "刷盘失败")))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("{}: {e}", t("Failed to replace config file", "替换配置文件失败")))?;
     Ok(())
 }
 

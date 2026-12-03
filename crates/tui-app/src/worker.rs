@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use ssh_agent_core::{
-    AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient,
-};
+use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient};
 use ssh_config_core::{
     ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, check_permissions,
     copy_public_key_with_askpass, delete_password, ensure_ed25519_key, inspect_effective_config,
@@ -17,6 +15,7 @@ use ssh_config_core::{
 
 use crate::cli::CliOptions;
 use crate::config::{AppConfig, ProviderProfile, save_config};
+use crate::i18n::{Lang, current_lang, t};
 
 #[derive(Debug, Clone)]
 pub struct BootstrapRequest {
@@ -170,7 +169,13 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 active_idx: next_idx,
             } => {
                 if next_providers.is_empty() {
-                    let _ = evt_tx.send(WorkerEvent::Error("至少需要保留一个后端配置。".to_string()));
+                    let _ = evt_tx.send(WorkerEvent::Error(
+                        t(
+                            "At least one provider profile is required.",
+                            "至少需要保留一个后端配置。",
+                        )
+                        .to_string(),
+                    ));
                     continue;
                 }
                 let safe_idx = next_idx.min(next_providers.len() - 1);
@@ -188,10 +193,14 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                             providers: providers.clone(),
                             active_idx: safe_idx,
                         });
-                        let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                            "已保存后端配置至 {}",
-                            opts.app_config_path.display()
-                        )));
+                        let msg = match current_lang() {
+                            Lang::Zh => format!("已保存后端配置至 {}", opts.app_config_path.display()),
+                            Lang::En => format!(
+                                "Saved provider config to {}",
+                                opts.app_config_path.display()
+                            ),
+                        };
+                        let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
                         let profile = providers[safe_idx].clone();
                         switch_to_provider(
                             &mut session,
@@ -213,19 +222,25 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
             }
             WorkerCmd::SyncTerminfo(alias) => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
-                        "正在同步本地 Terminfo 至 `{alias}` ..."
-                    )));
+                    let start_msg = match current_lang() {
+                        Lang::Zh => format!("正在同步本地 Terminfo 至 `{alias}` ..."),
+                        Lang::En => format!("Syncing local Terminfo to `{alias}` ..."),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::SystemLog(start_msg));
                     match sync_terminfo(&opts.config_path, &alias, &exe) {
                         Ok(term) => {
-                            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                                "已同步 `{term}` terminfo 至 `{alias}`（~/.terminfo）"
-                            )));
+                            let ok_msg = match current_lang() {
+                                Lang::Zh => format!("已同步 `{term}` terminfo 至 `{alias}`（~/.terminfo）"),
+                                Lang::En => format!("Synced `{term}` terminfo to `{alias}` (~/.terminfo)"),
+                            };
+                            let _ = evt_tx.send(WorkerEvent::SuccessLog(ok_msg));
                         }
                         Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::Error(format!(
-                                "同步 Terminfo 到 `{alias}` 失败: {e}"
-                            )));
+                            let err_msg = match current_lang() {
+                                Lang::Zh => format!("同步 Terminfo 到 `{alias}` 失败: {e}"),
+                                Lang::En => format!("Failed to sync Terminfo to `{alias}`: {e}"),
+                            };
+                            let _ = evt_tx.send(WorkerEvent::Error(err_msg));
                         }
                     }
                 }
@@ -246,13 +261,19 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     models: discovered_models.clone(),
                     active: model.clone(),
                 });
-                let _ = evt_tx.send(WorkerEvent::SystemLog(format!("已切换模型: {model}")));
+                let msg = match current_lang() {
+                    Lang::Zh => format!("已切换模型: {model}"),
+                    Lang::En => format!("Switched model: {model}"),
+                };
+                let _ = evt_tx.send(WorkerEvent::SystemLog(msg));
             }
             WorkerCmd::ReloadConfig => {
                 let content = read_config_or_empty(&opts.config_path);
                 session.sync_config_content(content.clone());
                 emit_config_snapshot(&opts.config_path, &content, &evt_tx);
-                let _ = evt_tx.send(WorkerEvent::SystemLog("已重新加载配置文件。".to_string()));
+                let _ = evt_tx.send(WorkerEvent::SystemLog(
+                    t("Reloaded SSH config from disk.", "已重新加载配置文件。").to_string(),
+                ));
             }
             WorkerCmd::InspectHost(alias) => {
                 match inspect_effective_config(&opts.config_path, &alias) {
@@ -270,14 +291,18 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     }
                     Err(e) => {
                         let _ =
-                            evt_tx.send(WorkerEvent::Error(format!("ssh -G {alias} 失败: {e}")));
+                            evt_tx.send(WorkerEvent::Error(format!("ssh -G {alias} failed: {e}")));
                     }
                 }
             }
             WorkerCmd::SendMessage(text) => {
                 if session.client_mut().config().model.is_empty() {
                     let _ = evt_tx.send(WorkerEvent::Error(
-                        "尚未连接本地模型：按 Ctrl+P 打开后端配置填入 Base URL / API Key。".to_string(),
+                        t(
+                            "No local model connected: press Ctrl+P to configure Base URL / API Key.",
+                            "尚未连接本地模型：按 Ctrl+P 打开后端配置填入 Base URL / API Key。",
+                        )
+                        .to_string(),
                     ));
                     continue;
                 }
@@ -296,9 +321,11 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                         }
                         AgentEvent::ToolResult { name, ok } => {
                             if !ok {
-                                let _ = evt_tx.send(WorkerEvent::ToolLog(format!(
-                                    "⚠ {name} 返回校验提示，模型正在修正..."
-                                )));
+                                let msg = match current_lang() {
+                                    Lang::Zh => format!("⚠ {name} 返回校验提示，模型正在修正..."),
+                                    Lang::En => format!("⚠ {name} returned validation hint, model retrying..."),
+                                };
+                                let _ = evt_tx.send(WorkerEvent::ToolLog(msg));
                             }
                         }
                         AgentEvent::ProposalReady(proposal) => {
@@ -316,17 +343,23 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     .await;
                 let _ = evt_tx.send(WorkerEvent::Busy(false));
                 if let Err(e) = res {
-                    let _ = evt_tx.send(WorkerEvent::Error(format!("AI 请求失败: {e}")));
+                    let msg = match current_lang() {
+                        Lang::Zh => format!("AI 请求失败: {e}"),
+                        Lang::En => format!("AI request failed: {e}"),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::Error(msg));
                 }
             }
             WorkerCmd::ConfirmProposal => match session.confirm_proposal(&opts.backup_dir) {
                 Ok(receipt) => {
                     let content = read_config_or_empty(&opts.config_path);
                     let hosts = ConfigDocument::parse(&content).list_hosts();
-                    let backup_note = receipt
-                        .backup_path
-                        .map(|p| format!("已写入配置（备份：{}）", p.display()))
-                        .unwrap_or_else(|| "已写入新配置文件（0600 权限）。".to_string());
+                    let backup_note = match (receipt.backup_path, current_lang()) {
+                        (Some(p), Lang::Zh) => format!("已写入配置（备份：{}）", p.display()),
+                        (Some(p), Lang::En) => format!("Config written (backup: {})", p.display()),
+                        (None, Lang::Zh) => "已写入新配置文件（0600 权限）。".to_string(),
+                        (None, Lang::En) => "Created new config file (0600 perms).".to_string(),
+                    };
                     let _ = evt_tx.send(WorkerEvent::ProposalChanged(None));
                     let _ = evt_tx.send(WorkerEvent::ProposalWritten {
                         hosts,
@@ -335,14 +368,22 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     });
                 }
                 Err(e) => {
-                    let _ = evt_tx.send(WorkerEvent::Error(format!("写入失败: {e}")));
+                    let msg = match current_lang() {
+                        Lang::Zh => format!("写入失败: {e}"),
+                        Lang::En => format!("Write failed: {e}"),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::Error(msg));
                 }
             },
             WorkerCmd::RejectProposal => {
                 session.reject_proposal();
                 let _ = evt_tx.send(WorkerEvent::ProposalChanged(None));
                 let _ = evt_tx.send(WorkerEvent::SystemLog(
-                    "已拒绝变更提案，未修改磁盘文件。".to_string(),
+                    t(
+                        "Proposal rejected; disk untouched.",
+                        "已拒绝变更提案，未修改磁盘文件。",
+                    )
+                    .to_string(),
                 ));
             }
             WorkerCmd::RollbackLatest => match list_backups(&opts.backup_dir) {
@@ -353,21 +394,32 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                             let content = read_config_or_empty(&opts.config_path);
                             session.sync_config_content(content.clone());
                             emit_config_snapshot(&opts.config_path, &content, &evt_tx);
-                            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                                "已回滚至备份：{}",
-                                latest.display()
-                            )));
+                            let msg = match current_lang() {
+                                Lang::Zh => format!("已回滚至备份：{}", latest.display()),
+                                Lang::En => format!("Rolled back to backup: {}", latest.display()),
+                            };
+                            let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
                         }
                         Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::Error(format!("回滚失败: {e}")));
+                            let msg = match current_lang() {
+                                Lang::Zh => format!("回滚失败: {e}"),
+                                Lang::En => format!("Rollback failed: {e}"),
+                            };
+                            let _ = evt_tx.send(WorkerEvent::Error(msg));
                         }
                     }
                 }
                 Ok(_) => {
-                    let _ = evt_tx.send(WorkerEvent::SystemLog("暂无可回滚的备份快照。".to_string()));
+                    let _ = evt_tx.send(WorkerEvent::SystemLog(
+                        t("No backup snapshots available.", "暂无可回滚的备份快照。").to_string(),
+                    ));
                 }
                 Err(e) => {
-                    let _ = evt_tx.send(WorkerEvent::Error(format!("读取备份目录失败: {e}")));
+                    let msg = match current_lang() {
+                        Lang::Zh => format!("读取备份目录失败: {e}"),
+                        Lang::En => format!("Failed to read backup dir: {e}"),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::Error(msg));
                 }
             },
         }
@@ -387,17 +439,19 @@ async fn switch_to_provider(
             *active_idx = new_idx;
             *session.client_mut() = new_client;
             discovered_models.clear();
-            let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
-                "正在连接 [{}] ({}) ...",
-                profile.name, profile.base_url
-            )));
+            let msg = match current_lang() {
+                Lang::Zh => format!("正在连接 [{}] ({}) ...", profile.name, profile.base_url),
+                Lang::En => format!("Connecting [{}] ({}) ...", profile.name, profile.base_url),
+            };
+            let _ = evt_tx.send(WorkerEvent::SystemLog(msg));
             discover_and_select(session, discovered_models, profile, new_idx, evt_tx).await;
         }
         Err(e) => {
-            let _ = evt_tx.send(WorkerEvent::Error(format!(
-                "后端 [{}] 配置无效: {e}",
-                profile.name
-            )));
+            let msg = match current_lang() {
+                Lang::Zh => format!("后端 [{}] 配置无效: {e}", profile.name),
+                Lang::En => format!("Invalid provider [{}] config: {e}", profile.name),
+            };
+            let _ = evt_tx.send(WorkerEvent::Error(msg));
         }
     }
 }
@@ -425,10 +479,11 @@ async fn discover_and_select(
                 models,
                 active_model: chosen.clone(),
             });
-            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                "已连接 [{}] · 模型: {chosen}",
-                profile.name
-            )));
+            let msg = match current_lang() {
+                Lang::Zh => format!("已连接 [{}] · 模型: {chosen}", profile.name),
+                Lang::En => format!("Connected [{}] · Model: {chosen}", profile.name),
+            };
+            let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
         }
         Ok(_) => {
             let _ = evt_tx.send(WorkerEvent::ProviderChanged {
@@ -436,12 +491,16 @@ async fn discover_and_select(
                 provider_idx,
                 connected: false,
                 models: Vec::new(),
-                active_model: "无对话模型".to_string(),
+                active_model: t("No chat model", "无对话模型").to_string(),
             });
-            let _ = evt_tx.send(WorkerEvent::Error(format!(
-                "后端 [{}] 已连接，但未发现可用对话模型。",
-                profile.name
-            )));
+            let msg = match current_lang() {
+                Lang::Zh => format!("后端 [{}] 已连接，但未发现可用对话模型。", profile.name),
+                Lang::En => format!(
+                    "Provider [{}] connected, but no chat models found.",
+                    profile.name
+                ),
+            };
+            let _ = evt_tx.send(WorkerEvent::Error(msg));
         }
         Err(e) => {
             let _ = evt_tx.send(WorkerEvent::ProviderChanged {
@@ -449,12 +508,19 @@ async fn discover_and_select(
                 provider_idx,
                 connected: false,
                 models: Vec::new(),
-                active_model: "未连接".to_string(),
+                active_model: t("Disconnected", "未连接").to_string(),
             });
-            let _ = evt_tx.send(WorkerEvent::Error(format!(
-                "未连接 [{}] ({}) — 按 Ctrl+P 可在界面直接配置 API: {e}",
-                profile.name, profile.base_url
-            )));
+            let msg = match current_lang() {
+                Lang::Zh => format!(
+                    "未连接 [{}] ({}) — 按 Ctrl+P 可在界面直接配置 API: {e}",
+                    profile.name, profile.base_url
+                ),
+                Lang::En => format!(
+                    "Not connected [{}] ({}) — press Ctrl+P to configure API: {e}",
+                    profile.name, profile.base_url
+                ),
+            };
+            let _ = evt_tx.send(WorkerEvent::Error(msg));
         }
     }
 }
@@ -474,43 +540,60 @@ fn run_host_bootstrap(
     let has_password = !req.password.is_empty();
     let mut temp_keychain_stored = false;
 
-    // 1. Store password in macOS Keychain if requested (or temporarily for ssh-copy-id)
     if has_password && (req.save_to_keychain || req.setup_ed25519_key) {
         match set_password(&account, &req.password) {
             Ok(()) => {
                 if req.save_to_keychain {
-                    let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                        "已将密码安全存入 macOS 钥匙串 (sshship.ssh.password / {account})"
-                    )));
+                    let msg = match current_lang() {
+                        Lang::Zh => format!(
+                            "已将密码安全存入 macOS 钥匙串 (sshship.ssh.password / {account})"
+                        ),
+                        Lang::En => format!(
+                            "Saved password to macOS Keychain (sshship.ssh.password / {account})"
+                        ),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
                 } else {
                     temp_keychain_stored = true;
                 }
             }
             Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::Error(format!("写入钥匙串失败: {e}")));
+                let msg = match current_lang() {
+                    Lang::Zh => format!("写入钥匙串失败: {e}"),
+                    Lang::En => format!("Failed to save to Keychain: {e}"),
+                };
+                let _ = evt_tx.send(WorkerEvent::Error(msg));
                 return;
             }
         }
     }
 
-    // 2. Generate independent ed25519 key & deploy via ssh-copy-id using SSH_ASKPASS
     let mut identity_tilde: Option<String> = None;
     if req.setup_ed25519_key {
         match ensure_ed25519_key(&req.alias) {
             Ok(outcome) => {
                 let tilde = outcome.tilde_path();
-                let action = match &outcome {
-                    KeyGenOutcome::Created(_) => "已生成独立 ed25519 密钥",
-                    KeyGenOutcome::Reused(_) => "复用已有独立密钥",
+                let ok_msg = match (&outcome, current_lang()) {
+                    (KeyGenOutcome::Created(_), Lang::Zh) => format!("已生成独立 ed25519 密钥: {tilde}"),
+                    (KeyGenOutcome::Created(_), Lang::En) => format!("Generated dedicated ed25519 key: {tilde}"),
+                    (KeyGenOutcome::Reused(_), Lang::Zh) => format!("复用已有独立密钥: {tilde}"),
+                    (KeyGenOutcome::Reused(_), Lang::En) => format!("Reused existing dedicated key: {tilde}"),
                 };
-                let _ = evt_tx.send(WorkerEvent::SuccessLog(format!("{action}: {tilde}")));
+                let _ = evt_tx.send(WorkerEvent::SuccessLog(ok_msg));
 
                 if has_password {
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
-                            "正在通过 SSH_ASKPASS 执行 ssh-copy-id 部署公钥至 {}@{}:{port} ...",
-                            req.user, req.hostname
-                        )));
+                        let copy_msg = match current_lang() {
+                            Lang::Zh => format!(
+                                "正在通过 SSH_ASKPASS 执行 ssh-copy-id 部署公钥至 {}@{}:{port} ...",
+                                req.user, req.hostname
+                            ),
+                            Lang::En => format!(
+                                "Deploying public key via ssh-copy-id (SSH_ASKPASS) to {}@{}:{port} ...",
+                                req.user, req.hostname
+                            ),
+                        };
+                        let _ = evt_tx.send(WorkerEvent::SystemLog(copy_msg));
                         match copy_public_key_with_askpass(
                             outcome.private_key_path(),
                             &req.user,
@@ -522,26 +605,39 @@ fn run_host_bootstrap(
                         ) {
                             Ok(_) => {
                                 let _ = evt_tx.send(WorkerEvent::SuccessLog(
-                                    "ssh-copy-id 公钥部署成功！".to_string(),
+                                    t("ssh-copy-id succeeded!", "ssh-copy-id 公钥部署成功！")
+                                        .to_string(),
                                 ));
                             }
                             Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!(
-                                    "ssh-copy-id 失败（仍将继续写入配置）: {e}"
-                                )));
+                                let msg = match current_lang() {
+                                    Lang::Zh => format!("ssh-copy-id 失败（仍将继续写入配置）: {e}"),
+                                    Lang::En => format!(
+                                        "ssh-copy-id failed (still writing host config): {e}"
+                                    ),
+                                };
+                                let _ = evt_tx.send(WorkerEvent::Error(msg));
                             }
                         }
                     }
                 } else {
                     let _ = evt_tx.send(WorkerEvent::SystemLog(
-                        "未填写密码，已跳过 ssh-copy-id（可稍后手动复制公钥）。".to_string(),
+                        t(
+                            "No password entered; skipped ssh-copy-id.",
+                            "未填写密码，已跳过 ssh-copy-id（可稍后手动复制公钥）。",
+                        )
+                        .to_string(),
                     ));
                 }
 
                 identity_tilde = Some(tilde);
             }
             Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::Error(format!("生成独立密钥失败: {e}")));
+                let msg = match current_lang() {
+                    Lang::Zh => format!("生成独立密钥失败: {e}"),
+                    Lang::En => format!("Failed to generate ed25519 key: {e}"),
+                };
+                let _ = evt_tx.send(WorkerEvent::Error(msg));
                 if temp_keychain_stored {
                     let _ = delete_password(&account);
                 }
@@ -554,7 +650,6 @@ fn run_host_bootstrap(
         let _ = delete_password(&account);
     }
 
-    // 3. Upsert host into ~/.ssh/config safely (ssh -G validated + backup + 0600 atomic write)
     let current = read_config_or_empty(&opts.config_path);
     let mut doc = ConfigDocument::parse(&current);
     let mut directives = vec![
@@ -576,7 +671,11 @@ fn run_host_bootstrap(
     directives.push(DirectiveSpec::new("StrictHostKeyChecking", "accept-new"));
 
     if let Err(e) = doc.upsert_host(req.alias.trim(), &directives) {
-        let _ = evt_tx.send(WorkerEvent::Error(format!("构建 Host 配置失败: {e}")));
+        let msg = match current_lang() {
+            Lang::Zh => format!("构建 Host 配置失败: {e}"),
+            Lang::En => format!("Failed to build host block: {e}"),
+        };
+        let _ = evt_tx.send(WorkerEvent::Error(msg));
         return;
     }
 
@@ -585,34 +684,44 @@ fn run_host_bootstrap(
         Ok(receipt) => {
             session.sync_config_content(next_content.clone());
             emit_config_snapshot(&opts.config_path, &next_content, evt_tx);
-            let bak = receipt
-                .backup_path
-                .map(|p| format!("（备份：{}）", p.display()))
-                .unwrap_or_default();
-            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                "主机 `{}` 接入完成并已写入配置{bak}",
-                req.alias
-            )));
+            let msg = match (receipt.backup_path, current_lang()) {
+                (Some(p), Lang::Zh) => {
+                    format!("主机 `{}` 接入完成并已写入配置（备份：{}）", req.alias, p.display())
+                }
+                (Some(p), Lang::En) => {
+                    format!("Host `{}` bootstrapped & saved (backup: {})", req.alias, p.display())
+                }
+                (None, Lang::Zh) => format!("主机 `{}` 接入完成并已写入配置", req.alias),
+                (None, Lang::En) => format!("Host `{}` bootstrapped & saved", req.alias),
+            };
+            let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
             if req.sync_terminfo
                 && let Ok(exe) = std::env::current_exe()
             {
                 match sync_terminfo(&opts.config_path, req.alias.trim(), &exe) {
                     Ok(term) => {
-                        let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
-                            "已同步 `{term}` terminfo 至 `{}`",
-                            req.alias
-                        )));
+                        let tmsg = match current_lang() {
+                            Lang::Zh => format!("已同步 `{term}` terminfo 至 `{}`", req.alias),
+                            Lang::En => format!("Synced `{term}` terminfo to `{}`", req.alias),
+                        };
+                        let _ = evt_tx.send(WorkerEvent::SuccessLog(tmsg));
                     }
                     Err(e) => {
-                        let _ = evt_tx.send(WorkerEvent::Error(format!(
-                            "Terminfo 同步未成功（不影响 SSH 连接）: {e}"
-                        )));
+                        let tmsg = match current_lang() {
+                            Lang::Zh => format!("Terminfo 同步未成功（不影响 SSH 连接）: {e}"),
+                            Lang::En => format!("Terminfo sync skipped/failed (SSH still works): {e}"),
+                        };
+                        let _ = evt_tx.send(WorkerEvent::Error(tmsg));
                     }
                 }
             }
         }
         Err(e) => {
-            let _ = evt_tx.send(WorkerEvent::Error(format!("写入配置失败: {e}")));
+            let msg = match current_lang() {
+                Lang::Zh => format!("写入配置失败: {e}"),
+                Lang::En => format!("Failed to write config: {e}"),
+            };
+            let _ = evt_tx.send(WorkerEvent::Error(msg));
         }
     }
 }
