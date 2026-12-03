@@ -104,9 +104,6 @@ fn translate_event(ev: Event) -> Option<RunEvent> {
             kind,
             ..
         }) => {
-            if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
-                return Some(RunEvent::Exit);
-            }
             // Single Esc from any non-Hosts pane (even inside focused inputs) returns directly to Hosts.
             if code == KeyCode::Esc
                 && matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)

@@ -174,11 +174,13 @@ CONFIG FILE:
   ~/.config/sshship/config.toml (auto-created with 0600 permissions on first run)
 
 KEYS IN TUI:
-  Ctrl+S                    Connect to selected Host via system `ssh`
-  Ctrl+Y                    Confirm and safely write pending AI proposal
-  Ctrl+N                    Reject pending AI proposal
-  Ctrl+R                    Reload ~/.ssh/config from disk
-  Ctrl+Q / Ctrl+C           Quit sshship"
+  Enter (in HOSTS)        Connect to selected Host via system `ssh`
+  Tab / Esc               Switch focus between HOSTS and Chat
+  Ctrl+Y / Ctrl+N         Confirm or reject pending AI proposal
+  Ctrl+P                  Open local LLM provider API settings
+  Ctrl+B                  Open New Host Bootstrap wizard
+  Ctrl+R                  Reload ~/.ssh/config from disk
+  Ctrl+Q                  Quit sshship"
 }
 
 fn home_dir() -> PathBuf {

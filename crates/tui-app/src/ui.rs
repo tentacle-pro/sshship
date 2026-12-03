@@ -611,7 +611,6 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+q", move |_| {
         bridge().exit_requested.store(true, Ordering::SeqCst);
     });
-    on_key("ctrl+s", move |_| connect_selected());
     on_key("ctrl+y", move |_| confirm_proposal());
     on_key("ctrl+n", move |_| reject_proposal());
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
@@ -908,7 +907,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .bg(move || theme().primary)
                                         .text_color(move || theme().primary_foreground)
                                         .on_press(connect_selected)
-                                        .child(text("[直连 SSH (Enter/Ctrl+S)]")),
+                                        .child(text("[直连 SSH (Enter)]")),
                                 )
                                 .child(
                                     view()
@@ -1646,11 +1645,11 @@ pub fn SshshipApp() -> impl IntoElement {
                 .child(
                     text(move || match active_pane.get() {
                         ActivePane::Hosts => {
-                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · n 接入新主机 · Tab 切对话 · Ctrl+P API配置"
+                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · n 接入主机 · Tab 切对话 · Ctrl+P API配置"
                         }
                         ActivePane::Search => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         ActivePane::Chat => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+B 接入新主机 · Ctrl+P API配置"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Esc 切主机 · Ctrl+B 接入主机 · Ctrl+P API配置"
                         }
                         ActivePane::Settings => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"
@@ -1660,6 +1659,9 @@ pub fn SshshipApp() -> impl IntoElement {
                         }
                     })
                     .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text("Ctrl+Q 退出").text_color(move || theme().muted_foreground),
                 ),
         )
 }
