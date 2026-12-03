@@ -37,6 +37,32 @@ pub fn set_password(_account: &str, _password: &str) -> Result<(), KeychainError
     Err(KeychainError::UnsupportedPlatform)
 }
 
+/// Check whether a password entry exists in the macOS Keychain for `account`
+/// **without** reading secret password data (`kSecReturnData`), so browsing hosts
+/// with `j/k` never triggers a macOS Keychain authorization prompt.
+#[cfg(target_os = "macos")]
+pub fn has_password(account: &str) -> Result<bool, KeychainError> {
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+
+    let mut search = ItemSearchOptions::new();
+    search
+        .class(ItemClass::generic_password())
+        .service(KEYCHAIN_SERVICE)
+        .account(account)
+        .load_attributes(true);
+
+    match search.search() {
+        Ok(results) => Ok(!results.is_empty()),
+        Err(e) if e.code() == -25300 => Ok(false), // errSecItemNotFound
+        Err(e) => Err(KeychainError::Backend(e.to_string())),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_password(_account: &str) -> Result<bool, KeychainError> {
+    Ok(false)
+}
+
 /// Look up a password in the macOS Keychain. Returns `Ok(None)` if no entry exists.
 #[cfg(target_os = "macos")]
 pub fn get_password(account: &str) -> Result<Option<String>, KeychainError> {

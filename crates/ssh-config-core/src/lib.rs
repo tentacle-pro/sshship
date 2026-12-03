@@ -24,7 +24,8 @@ pub use diff::unified_diff;
 pub use edit::{AuditWarning, DirectiveSpec, EditError, is_multi_value_directive};
 pub use jump::{JumpChain, JumpHop};
 pub use keychain::{
-    KEYCHAIN_SERVICE, KeychainError, delete_password, get_password, keychain_account, set_password,
+    KEYCHAIN_SERVICE, KeychainError, delete_password, get_password, has_password,
+    keychain_account, set_password,
 };
 pub use safe_io::{SafeIoError, WriteReceipt, check_permissions, list_backups, restore_backup, write_config_safely};
 pub use validator::{

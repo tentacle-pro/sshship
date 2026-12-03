@@ -9,7 +9,7 @@ use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal,
 use ssh_config_core::{
     ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, audit_startup_permissions,
     check_config_full, copy_public_key_with_askpass, delete_password, ensure_ed25519_key,
-    expand_tilde, get_password, inspect_effective_config, keychain_account, list_backups,
+    expand_tilde, has_password, inspect_effective_config, keychain_account, list_backups,
     restore_backup, set_password, sync_terminfo, write_config_safely,
 };
 
@@ -514,7 +514,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     {
                         let port = eff.first("port").unwrap_or("22");
                         let acc = keychain_account(user, hostname, port);
-                        let has_pw = get_password(&acc).ok().flatten().is_some();
+                        let has_pw = has_password(&acc).unwrap_or(false);
                         (Some(acc), has_pw)
                     } else {
                         (None, false)

@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 
 use thiserror::Error;
 
-use crate::keychain::{KeychainError, get_password, keychain_account};
+use crate::keychain::{KeychainError, has_password, keychain_account};
 use crate::validator::{ValidationError, inspect_effective_config};
 
 pub const ASKPASS_ACCOUNT_ENV: &str = "SSHSHIP_ASKPASS_ACCOUNT";
@@ -99,11 +99,11 @@ pub fn resolve_auth_strategy(
         }
     }
 
-    // Tier 2: Check macOS Keychain for `<user>@<hostname>:<port>`
+    // Tier 2: Check macOS Keychain for `<user>@<hostname>:<port>` (attribute-only, no popup)
     if let (Some(user), Some(hostname)) = (eff.first("user"), eff.first("hostname")) {
         let port = eff.first("port").unwrap_or("22");
         let account = keychain_account(user, hostname, port);
-        if get_password(&account)?.is_some() {
+        if has_password(&account)? {
             return Ok(AuthStrategy::KeychainPassword { account });
         }
     }
