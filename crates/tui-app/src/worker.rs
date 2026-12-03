@@ -796,15 +796,25 @@ fn run_host_bootstrap(
                 .parent()
                 .unwrap_or_else(|| Path::new("."));
             emit_config_snapshot(&opts.config_path, app_cfg_dir, &next_content, evt_tx);
+            let action_zh = if req.setup_ed25519_key {
+                "接入完成并已写入配置"
+            } else {
+                "配置已更新"
+            };
+            let action_en = if req.setup_ed25519_key {
+                "bootstrapped & saved"
+            } else {
+                "config saved"
+            };
             let msg = match (receipt.backup_path, current_lang()) {
                 (Some(p), Lang::Zh) => {
-                    format!("主机 `{}` 接入完成并已写入配置（备份：{}）", req.alias, p.display())
+                    format!("主机 `{}` {action_zh}（备份：{}）", req.alias, p.display())
                 }
                 (Some(p), Lang::En) => {
-                    format!("Host `{}` bootstrapped & saved (backup: {})", req.alias, p.display())
+                    format!("Host `{}` {action_en} (backup: {})", req.alias, p.display())
                 }
-                (None, Lang::Zh) => format!("主机 `{}` 接入完成并已写入配置", req.alias),
-                (None, Lang::En) => format!("Host `{}` bootstrapped & saved", req.alias),
+                (None, Lang::Zh) => format!("主机 `{}` {action_zh}", req.alias),
+                (None, Lang::En) => format!("Host `{}` {action_en}", req.alias),
             };
             let _ = evt_tx.send(WorkerEvent::SuccessLog(msg));
             if req.sync_terminfo

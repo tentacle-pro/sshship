@@ -49,6 +49,8 @@ pub struct BootstrapPrefill {
     pub proxy_jump: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub setup_ed25519_key: Option<bool>,
 }
 
 /// Outcome of executing a single tool call.
@@ -226,7 +228,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "request_host_bootstrap",
-                "description": "当用户需要接入新主机并存入 macOS 钥匙串、生成独立 ed25519 密钥并 ssh-copy-id 部署公钥时调用。此工具会在 TUI 弹出带掩码密码框的安全向导并预填参数（绝不在此参数中传密码）。",
+                "description": "当用户需要接入新主机或为已有主机安全保存登录密码到 macOS 钥匙串、或按需生成独立 ed25519 密钥并 ssh-copy-id 部署公钥时调用。此工具会在 TUI 弹出带掩码密码框的安全向导并预填参数（绝不在此参数中传密码）。向导内各复选框均可由用户自由勾选或取消。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -235,7 +237,8 @@ pub fn tool_definitions() -> Vec<Value> {
                         "port": { "type": "string", "description": "SSH 端口，默认 22" },
                         "user": { "type": "string", "description": "登录用户名" },
                         "proxy_jump": { "type": "string", "description": "可选跳板机别名" },
-                        "note": { "type": "string", "description": "可选主机备注（最多 50 个字符）" }
+                        "note": { "type": "string", "description": "可选主机备注（最多 50 个字符）" },
+                        "setup_ed25519_key": { "type": "boolean", "description": "是否默认勾选生成独立 ed25519 密钥并 ssh-copy-id；若用户明确只想把密码存入钥匙串而不生成密钥，请传 false" }
                     },
                     "required": ["alias", "hostname", "user"]
                 }
@@ -540,6 +543,7 @@ pub fn execute_tool_with_pending_keys(
                 .and_then(Value::as_str)
                 .map(truncate_host_note)
                 .filter(|s| !s.is_empty());
+            let setup_ed25519_key = args.get("setup_ed25519_key").and_then(Value::as_bool);
 
             let prefill = BootstrapPrefill {
                 alias: alias.to_string(),
@@ -548,12 +552,13 @@ pub fn execute_tool_with_pending_keys(
                 user: user.to_string(),
                 proxy_jump,
                 note,
+                setup_ed25519_key,
             };
             ToolExecution {
                 output: serde_json::json!({
                     "wizard_opened": true,
                     "prefill": prefill,
-                    "note": "已在 TUI 中弹出安全新主机引导向导并预填好上述参数。请告知用户在掩码密码框中输入初始密码，即可安全存入 macOS 钥匙串、生成独立 ed25519 密钥并完成 ssh-copy-id 与配置写入。"
+                    "note": "已在 TUI 中弹出安全引导向导并预填好上述参数。请告知用户在掩码密码框中输入密码，并在表单中按需勾选或取消『存入 macOS 钥匙串』、『生成独立 ed25519 密钥并 ssh-copy-id』、『同步 Terminfo』等选项，提交后系统仅会执行用户实际勾选的操作（切勿声称必然会生成密钥或写入 UseKeychain）。"
                 })
                 .to_string(),
                 ok: true,
