@@ -248,12 +248,13 @@ fn fuzzy_matches(host: &HostSummary, query: &str) -> bool {
         return true;
     }
     let hay = format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         host.alias,
         host.patterns.join(" "),
         host.hostname.as_deref().unwrap_or(""),
         host.user.as_deref().unwrap_or(""),
         host.proxy_jump.as_deref().unwrap_or(""),
+        host.note.as_deref().unwrap_or(""),
     )
     .to_ascii_lowercase();
     q.split_whitespace().all(|tok| hay.contains(tok))
@@ -315,6 +316,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let boot_port = signal("22".to_string());
     let boot_user = signal("root".to_string());
     let boot_proxy = signal(String::new());
+    let boot_note = signal(String::new());
     let boot_password = signal(String::new());
     let boot_save_keychain = signal(true);
     let boot_setup_key = signal(true);
@@ -464,6 +466,7 @@ pub fn SshshipApp() -> impl IntoElement {
                         boot_port.set(prefill.port);
                         boot_user.set(prefill.user);
                         boot_proxy.set(prefill.proxy_jump.unwrap_or_default());
+                        boot_note.set(prefill.note.unwrap_or_default());
                         boot_password.set(String::new());
                         boot_error.set(None);
                         chat_ref.blur();
@@ -724,6 +727,7 @@ pub fn SshshipApp() -> impl IntoElement {
             if pj.is_empty() { None } else { Some(pj) }
         };
         let password = boot_password.get();
+        let note = ssh_config_core::truncate_host_note(&boot_note.get());
         // Immediately clear plaintext password from UI signal memory
         boot_password.set(String::new());
 
@@ -733,11 +737,13 @@ pub fn SshshipApp() -> impl IntoElement {
             port,
             user,
             proxy_jump,
+            note,
             password,
             save_to_keychain: boot_save_keychain.get(),
             setup_ed25519_key: boot_setup_key.get(),
             sync_terminfo: boot_sync_terminfo.get(),
         }));
+        boot_note.set(String::new());
         focus_chat();
     };
 
@@ -988,6 +994,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                         let alias_bg = item.get().alias.clone();
                                         let alias_fg = item.get().alias.clone();
                                         let alias_sub = item.get().alias.clone();
+                                        let alias_note = item.get().alias.clone();
                                         view()
                                             .flex_col()
                                             .px_1()
@@ -1037,6 +1044,25 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         }
                                                     }),
                                             )
+                                            .child(when(
+                                                move || item.get().note.is_some(),
+                                                move || {
+                                                    let alias_note = alias_note.clone();
+                                                    text(move || {
+                                                        item.get().note.unwrap_or_default()
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .text_color(move || {
+                                                        if selected_alias.get().as_deref()
+                                                            == Some(alias_note.as_str())
+                                                        {
+                                                            theme().primary_foreground
+                                                        } else {
+                                                            theme().muted_foreground
+                                                        }
+                                                    })
+                                                },
+                                            ))
                                     },
                                 )),
                             ),
@@ -1691,6 +1717,46 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     .on_change(move |s: &str| {
                                                         boot_proxy.set(s.to_owned())
                                                     }),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(text(move || {
+                                                tr(lang.get(), "Note     : ", "备注 Note  : ")
+                                            }))
+                                            .child(
+                                                input()
+                                                    .flex_1()
+                                                    .value(move || boot_note.get())
+                                                    .placeholder(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "Optional host note (max 50 chars)",
+                                                            "可选主机备注（最多 50 个字符）",
+                                                        )
+                                                        .to_string()
+                                                    })
+                                                    .on_change(move |s: &str| {
+                                                        let clipped: String = s
+                                                            .chars()
+                                                            .take(
+                                                                ssh_config_core::MAX_HOST_NOTE_CHARS,
+                                                            )
+                                                            .collect();
+                                                        boot_note.set(clipped);
+                                                    }),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    format!(
+                                                        "{}/{}",
+                                                        boot_note.get().chars().count(),
+                                                        ssh_config_core::MAX_HOST_NOTE_CHARS
+                                                    )
+                                                })
+                                                .text_color(move || theme().muted_foreground),
                                             ),
                                     )
                                     .child(

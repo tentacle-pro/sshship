@@ -52,6 +52,25 @@ pub struct DirectiveLine {
     pub inline_comment: Option<String>,
 }
 
+/// Prefix for `sshship`-managed host note comments inside a `Host` block.
+pub const NOTE_COMMENT_PREFIX: &str = "# sshship:note ";
+/// Maximum number of Unicode characters allowed in a host note.
+pub const MAX_HOST_NOTE_CHARS: usize = 50;
+
+/// Normalize and truncate a host note to at most `MAX_HOST_NOTE_CHARS` characters,
+/// stripping newlines/tabs.
+pub fn truncate_host_note(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    single_line
+        .trim()
+        .chars()
+        .take(MAX_HOST_NOTE_CHARS)
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostSummary {
     pub alias: String,
@@ -61,6 +80,8 @@ pub struct HostSummary {
     pub port: Option<String>,
     pub proxy_jump: Option<String>,
     pub identity_files: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
     pub is_wildcard: bool,
     pub line_number: usize,
 }
@@ -143,6 +164,22 @@ impl HostBlock {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Extract the `sshship:note` comment value if present inside this `Host` block.
+    pub fn note(&self) -> Option<String> {
+        self.items.iter().find_map(|item| match item {
+            LineItem::Comment(raw) => {
+                let trimmed = raw.trim();
+                let rest = trimmed
+                    .strip_prefix("# sshship:note")
+                    .or_else(|| trimmed.strip_prefix("#sshship:note"))?;
+                let rest = rest.strip_prefix(':').unwrap_or(rest);
+                let clean = truncate_host_note(rest);
+                (!clean.is_empty()).then_some(clean)
+            }
+            _ => None,
+        })
     }
 
     pub fn to_block_string(&self, line_ending: &str) -> String {
@@ -272,6 +309,7 @@ impl ConfigDocument {
                         port: h.first_directive_value("Port"),
                         proxy_jump: h.first_directive_value("ProxyJump"),
                         identity_files: h.all_directive_values("IdentityFile"),
+                        note: h.note(),
                         is_wildcard: h.is_wildcard_only(),
                         line_number: line_no,
                     });

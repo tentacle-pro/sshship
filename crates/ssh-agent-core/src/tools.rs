@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ssh_config_core::{
     AuditWarning, ConfigDocument, DirectiveSpec, expand_tilde, sshship_keys_dir, to_tilde_path,
-    unified_diff, validate_config_str, validate_managed_key_name,
+    truncate_host_note, unified_diff, validate_config_str, validate_managed_key_name,
 };
 
 use crate::skills::{get_skill, skill_names};
@@ -47,6 +47,8 @@ pub struct BootstrapPrefill {
     pub port: String,
     pub user: String,
     pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// Outcome of executing a single tool call.
@@ -138,6 +140,10 @@ pub fn tool_definitions() -> Vec<Value> {
                                 },
                                 "required": ["key", "value"]
                             }
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "可选主机备注（最多 50 个字符，写入 `# sshship:note ...` 注释并显示在主机列表连接串下方）"
                         }
                     },
                     "required": ["alias", "directives"]
@@ -167,6 +173,10 @@ pub fn tool_definitions() -> Vec<Value> {
                         "remove_keys": {
                             "type": "array",
                             "items": { "type": "string" }
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "可选更新主机备注（最多 50 个字符；传空字符串可清除备注）"
                         }
                     },
                     "required": ["alias"]
@@ -224,7 +234,8 @@ pub fn tool_definitions() -> Vec<Value> {
                         "hostname": { "type": "string", "description": "IP 或域名" },
                         "port": { "type": "string", "description": "SSH 端口，默认 22" },
                         "user": { "type": "string", "description": "登录用户名" },
-                        "proxy_jump": { "type": "string", "description": "可选跳板机别名" }
+                        "proxy_jump": { "type": "string", "description": "可选跳板机别名" },
+                        "note": { "type": "string", "description": "可选主机备注（最多 50 个字符）" }
                     },
                     "required": ["alias", "hostname", "user"]
                 }
@@ -338,6 +349,11 @@ pub fn execute_tool_with_pending_keys(
             if let Err(e) = doc.upsert_host(alias, &directives) {
                 return err_exec(e.to_string());
             }
+            if let Some(raw_note) = args.get("note").and_then(Value::as_str) {
+                if let Err(e) = doc.set_host_note(alias, Some(raw_note)) {
+                    return err_exec(e.to_string());
+                }
+            }
             build_proposal(
                 format!("新增/更新 Host `{alias}`"),
                 alias,
@@ -373,6 +389,16 @@ pub fn execute_tool_with_pending_keys(
             let mut doc = ConfigDocument::parse(base_content);
             if let Err(e) = doc.update_directives(alias, &set, &remove_keys) {
                 return err_exec(e.to_string());
+            }
+            if let Some(raw_note) = args.get("note").and_then(Value::as_str) {
+                let note_opt = if raw_note.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_note)
+                };
+                if let Err(e) = doc.set_host_note(alias, note_opt) {
+                    return err_exec(e.to_string());
+                }
             }
             build_proposal(
                 format!("更新 Host `{alias}` 指令"),
@@ -509,6 +535,11 @@ pub fn execute_tool_with_pending_keys(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let note = args
+                .get("note")
+                .and_then(Value::as_str)
+                .map(truncate_host_note)
+                .filter(|s| !s.is_empty());
 
             let prefill = BootstrapPrefill {
                 alias: alias.to_string(),
@@ -516,6 +547,7 @@ pub fn execute_tool_with_pending_keys(
                 port,
                 user: user.to_string(),
                 proxy_jump,
+                note,
             };
             ToolExecution {
                 output: serde_json::json!({

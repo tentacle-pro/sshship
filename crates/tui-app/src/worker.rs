@@ -24,6 +24,7 @@ pub struct BootstrapRequest {
     pub port: String,
     pub user: String,
     pub proxy_jump: Option<String>,
+    pub note: String,
     pub password: String,
     pub save_to_keychain: bool,
     pub setup_ed25519_key: bool,
@@ -781,6 +782,9 @@ fn run_host_bootstrap(
         };
         let _ = evt_tx.send(WorkerEvent::Error(msg));
         return;
+    }
+    if !req.note.trim().is_empty() {
+        let _ = doc.set_host_note(req.alias.trim(), Some(&req.note));
     }
 
     let next_content = doc.to_config_string();

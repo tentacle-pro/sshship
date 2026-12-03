@@ -215,4 +215,25 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn propose_upsert_host_supports_note_within_50_chars() {
+        let args = serde_json::json!({
+            "alias": "luzhua",
+            "directives": [
+                { "key": "HostName", "value": "119.45.214.115" },
+                { "key": "User", "value": "root" }
+            ],
+            "note": "鹿爪生产机\n换行应去掉"
+        })
+        .to_string();
+
+        let res = execute_tool("propose_upsert_host", &args, "");
+        assert!(res.ok, "unexpected error: {}", res.output);
+        let prop = res.proposal.expect("proposal should be present");
+        assert!(prop.validation_ok);
+        assert!(prop.after_content.contains("# sshship:note 鹿爪生产机 换行应去掉"));
+        let hosts = ssh_config_core::ConfigDocument::parse(&prop.after_content).list_hosts();
+        assert_eq!(hosts[0].note.as_deref(), Some("鹿爪生产机 换行应去掉"));
+    }
 }

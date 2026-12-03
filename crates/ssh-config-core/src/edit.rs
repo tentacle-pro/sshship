@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::bootstrap::expand_tilde;
-use crate::cst::{Block, ConfigDocument, DirectiveLine, HostBlock, LineItem};
+use crate::cst::{
+    Block, ConfigDocument, DirectiveLine, HostBlock, LineItem, NOTE_COMMENT_PREFIX,
+    truncate_host_note,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectiveSpec {
@@ -109,6 +112,35 @@ impl ConfigDocument {
             }),
         );
         self.trailing_newline = true;
+        Ok(())
+    }
+
+    /// Set or clear the `# sshship:note ...` comment on an exact single-pattern `Host <alias>` block.
+    /// Notes are sanitized and truncated to at most `MAX_HOST_NOTE_CHARS` (50) characters.
+    pub fn set_host_note(&mut self, alias: &str, note: Option<&str>) -> Result<(), EditError> {
+        validate_alias(alias)?;
+        let block = self
+            .find_exact_host_mut(alias)
+            .ok_or_else(|| EditError::HostNotFound(alias.to_string()))?;
+
+        let indent = block.detected_indent();
+        block.items.retain(|item| match item {
+            LineItem::Comment(raw) => {
+                let t = raw.trim();
+                !t.starts_with("# sshship:note") && !t.starts_with("#sshship:note")
+            }
+            _ => true,
+        });
+
+        if let Some(raw_note) = note {
+            let clean = truncate_host_note(raw_note);
+            if !clean.is_empty() {
+                block.items.insert(
+                    0,
+                    LineItem::Comment(format!("{indent}{NOTE_COMMENT_PREFIX}{clean}")),
+                );
+            }
+        }
         Ok(())
     }
 

@@ -16,7 +16,10 @@ pub use bootstrap::{
     sanitize_alias_for_key, sshship_keys_dir, sync_terminfo, to_tilde_path,
     validate_managed_key_name,
 };
-pub use cst::{Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MatchBlock};
+pub use cst::{
+    Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MAX_HOST_NOTE_CHARS,
+    MatchBlock, NOTE_COMMENT_PREFIX, truncate_host_note,
+};
 pub use diff::unified_diff;
 pub use edit::{AuditWarning, DirectiveSpec, EditError, is_multi_value_directive};
 pub use jump::{JumpChain, JumpHop};
@@ -459,5 +462,27 @@ Host node-b
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_note_round_trip_truncates_to_50_chars_and_clears() {
+        let mut doc = ConfigDocument::parse("Host demo\n  HostName 10.0.0.1\n  User ops\n");
+        let long_note = "12345678901234567890123456789012345678901234567890EXTRA";
+        doc.set_host_note("demo", Some(long_note)).unwrap();
+
+        let rendered = doc.to_config_string();
+        assert!(rendered.contains("  # sshship:note 12345678901234567890123456789012345678901234567890\n"));
+        assert!(!rendered.contains("EXTRA"));
+
+        let reparsed = ConfigDocument::parse(&rendered);
+        let hosts = reparsed.list_hosts();
+        assert_eq!(hosts[0].note.as_deref().unwrap().chars().count(), 50);
+        assert_eq!(reparsed.to_config_string(), rendered);
+
+        // Clear note
+        let mut cleared = reparsed;
+        cleared.set_host_note("demo", None).unwrap();
+        assert!(cleared.list_hosts()[0].note.is_none());
+        assert!(!cleared.to_config_string().contains("sshship:note"));
     }
 }
