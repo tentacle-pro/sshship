@@ -2090,10 +2090,11 @@ pub fn SshshipApp() -> impl IntoElement {
                                         },
                                     ))
                                     .child(
-                                        // Pi / Hermes-inspired structured Agent Prompt Box (3-row multiline + header bar)
+                                        // Codex / Antigravity CLI-style spacious input area (no background, no header bar)
                                         view()
-                                            .flex_col()
-                                            .border_1()
+                                            .flex_row()
+                                            .border_t_1()
+                                            .border_b_1()
                                             .border_color(move || {
                                                 if active_pane.get() == ActivePane::Chat {
                                                     theme().primary
@@ -2101,109 +2102,43 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     theme().border
                                                 }
                                             })
-                                            .bg(move || theme().card)
-                                            .px_1()
+                                            .px_2()
+                                            .py_2()
                                             .child(
-                                                view()
-                                                    .flex_row()
-                                                    .justify_between()
-                                                    .border_b_1()
-                                                    .border_color(move || theme().border)
-                                                    .child(
-                                                        text(move || {
-                                                            let badge = if active_pane.get()
-                                                                == ActivePane::Chat
-                                                            {
-                                                                "❯ PROMPT"
-                                                            } else {
-                                                                "  PROMPT"
-                                                            };
-                                                            let hint = tr(
-                                                                lang.get(),
-                                                                "Enter send · Shift+Enter newline",
-                                                                "Enter 发送 · Shift+Enter 换行",
-                                                            );
-                                                            format!("{badge} · {hint}")
-                                                        })
-                                                        .text_color(move || {
-                                                            if active_pane.get() == ActivePane::Chat
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().muted_foreground
-                                                            }
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        text(move || {
-                                                            if busy.get() {
-                                                                tr(
-                                                                    lang.get(),
-                                                                    "◐ thinking...",
-                                                                    "◐ 思考中...",
-                                                                )
-                                                                .to_string()
-                                                            } else {
-                                                                format!(
-                                                                    "● {}",
-                                                                    active_model.get()
-                                                                )
-                                                            }
-                                                        })
-                                                        .text_color(move || {
-                                                            if busy.get() {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().muted_foreground
-                                                            }
-                                                        }),
-                                                    ),
+                                                text("› ").text_color(move || {
+                                                    if active_pane.get() == ActivePane::Chat {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().muted_foreground
+                                                    }
+                                                }),
                                             )
                                             .child(
-                                                view()
-                                                    .flex_row()
-                                                    .py_1()
-                                                    .child(
-                                                        text("❯ ").text_color(move || {
-                                                            if active_pane.get() == ActivePane::Chat
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().muted_foreground
-                                                            }
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        input()
-                                                            .element_ref(&chat_ref)
-                                                            .flex_1()
-                                                            .h(px(48.0))
-                                                            .multiline(true)
-                                                            .submit_behavior(SubmitBehavior::Submit)
-                                                            .auto_focus(true)
-                                                            .value(move || chat_draft.get())
-                                                            .on_change(move |s: &str| {
-                                                                active_pane.set(ActivePane::Chat);
-                                                                chat_draft.set(s.to_owned());
-                                                            })
-                                                            .on_submit(move |s: &str| {
-                                                                let trimmed = s.trim().to_string();
-                                                                if !trimmed.is_empty()
-                                                                    && !busy.get()
-                                                                {
-                                                                    push_entry(
-                                                                        ChatEntryKind::User,
-                                                                        trimmed.clone(),
-                                                                    );
-                                                                    chat_draft.set(String::new());
-                                                                    send_cmd(
-                                                                        WorkerCmd::SendMessage(
-                                                                            trimmed,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }),
-                                                    ),
+                                                input()
+                                                    .element_ref(&chat_ref)
+                                                    .flex_1()
+                                                    .h(px(48.0))
+                                                    .multiline(true)
+                                                    .submit_behavior(SubmitBehavior::Submit)
+                                                    .auto_focus(true)
+                                                    .value(move || chat_draft.get())
+                                                    .on_change(move |s: &str| {
+                                                        active_pane.set(ActivePane::Chat);
+                                                        chat_draft.set(s.to_owned());
+                                                    })
+                                                    .on_submit(move |s: &str| {
+                                                        let trimmed = s.trim().to_string();
+                                                        if !trimmed.is_empty() && !busy.get() {
+                                                            push_entry(
+                                                                ChatEntryKind::User,
+                                                                trimmed.clone(),
+                                                            );
+                                                            chat_draft.set(String::new());
+                                                            send_cmd(WorkerCmd::SendMessage(
+                                                                trimmed,
+                                                            ));
+                                                        }
+                                                    }),
                                             ),
                                     )
                             },
