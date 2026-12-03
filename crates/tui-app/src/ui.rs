@@ -307,6 +307,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let form_key = signal(String::new());
     let form_model = signal(String::new());
     let form_error = signal(Option::<String>::None);
+    let pending_delete_provider = signal(Option::<usize>::None);
 
     // Host bootstrap wizard drafts (password is masked & never sent to AI)
     let boot_alias = signal(String::new());
@@ -373,6 +374,7 @@ pub fn SshshipApp() -> impl IntoElement {
 
     let toggle_settings = move || {
         form_error.set(None);
+        pending_delete_provider.set(None);
         if active_pane.get() == ActivePane::Settings {
             focus_chat();
         } else {
@@ -1186,39 +1188,110 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                             )
                                                                         })),
                                                                 )
-                                                                .child(
-                                                                    view()
-                                                                        .px_1()
-                                                                        .bg(move || {
-                                                                            theme().secondary
-                                                                        })
-                                                                        .text_color(move || {
-                                                                            theme()
-                                                                                .secondary_foreground
-                                                                        })
-                                                                        .on_press(move || {
-                                                                            let mut list =
-                                                                                providers.get();
-                                                                            if list.len() > 1
-                                                                                && idx < list.len()
-                                                                            {
-                                                                                list.remove(idx);
-                                                                                send_cmd(
-                                                                                    WorkerCmd::SaveProviders {
-                                                                                        providers: list,
-                                                                                        active_idx: 0,
-                                                                                    },
-                                                                                );
-                                                                            }
-                                                                        })
-                                                                        .child(text(move || {
-                                                                            tr(
-                                                                                lang.get(),
-                                                                                "[Del]",
-                                                                                "[删除]",
+                                                                .child(when(
+                                                                    move || {
+                                                                        pending_delete_provider
+                                                                            .get()
+                                                                            == Some(idx)
+                                                                    },
+                                                                    move || {
+                                                                        view()
+                                                                            .flex_row()
+                                                                            .gap_1()
+                                                                            .child(
+                                                                                view()
+                                                                                    .px_1()
+                                                                                    .bg(move || {
+                                                                                        theme().destructive
+                                                                                    })
+                                                                                    .text_color(move || {
+                                                                                        theme().primary_foreground
+                                                                                    })
+                                                                                    .on_press(move || {
+                                                                                        let mut list =
+                                                                                            providers.get();
+                                                                                        if list.len() > 1
+                                                                                            && idx < list.len()
+                                                                                        {
+                                                                                            list.remove(idx);
+                                                                                            pending_delete_provider.set(None);
+                                                                                            send_cmd(
+                                                                                                WorkerCmd::SaveProviders {
+                                                                                                    providers: list,
+                                                                                                    active_idx: 0,
+                                                                                                },
+                                                                                            );
+                                                                                        }
+                                                                                    })
+                                                                                    .child(text(move || {
+                                                                                        tr(
+                                                                                            lang.get(),
+                                                                                            "[Confirm Del?]",
+                                                                                            "[确认删除?]",
+                                                                                        )
+                                                                                    })),
                                                                             )
-                                                                        })),
-                                                                ),
+                                                                            .child(
+                                                                                view()
+                                                                                    .px_1()
+                                                                                    .bg(move || {
+                                                                                        theme().secondary
+                                                                                    })
+                                                                                    .text_color(move || {
+                                                                                        theme().secondary_foreground
+                                                                                    })
+                                                                                    .on_press(move || {
+                                                                                        pending_delete_provider.set(None);
+                                                                                    })
+                                                                                    .child(text(move || {
+                                                                                        tr(
+                                                                                            lang.get(),
+                                                                                            "[Cancel]",
+                                                                                            "[取消]",
+                                                                                        )
+                                                                                    })),
+                                                                            )
+                                                                    },
+                                                                ))
+                                                                .child(when(
+                                                                    move || {
+                                                                        pending_delete_provider
+                                                                            .get()
+                                                                            != Some(idx)
+                                                                    },
+                                                                    move || {
+                                                                        view()
+                                                                            .px_1()
+                                                                            .bg(move || {
+                                                                                theme().secondary
+                                                                            })
+                                                                            .text_color(move || {
+                                                                                theme().secondary_foreground
+                                                                            })
+                                                                            .on_press(move || {
+                                                                                if providers.get().len() <= 1 {
+                                                                                    form_error.set(Some(
+                                                                                        tr(
+                                                                                            lang.get(),
+                                                                                            "At least one provider profile must remain.",
+                                                                                            "至少需要保留一个模型提供商。",
+                                                                                        )
+                                                                                        .to_string(),
+                                                                                    ));
+                                                                                } else {
+                                                                                    form_error.set(None);
+                                                                                    pending_delete_provider.set(Some(idx));
+                                                                                }
+                                                                            })
+                                                                            .child(text(move || {
+                                                                                tr(
+                                                                                    lang.get(),
+                                                                                    "[Del]",
+                                                                                    "[删除]",
+                                                                                )
+                                                                            }))
+                                                                    },
+                                                                )),
                                                         )
                                                 },
                                             )),
