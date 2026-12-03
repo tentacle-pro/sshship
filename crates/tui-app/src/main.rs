@@ -28,8 +28,8 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use ssh_config_core::{ASKPASS_ACCOUNT_ENV, AuthStrategy, get_password, resolve_auth_strategy};
 
 use crate::cli::{CliAction, help_text, parse_cli};
-use crate::ui::{SshshipApp, bridge, init_bridge, push_host_log, reset_exit_flags};
-use crate::worker::spawn_worker;
+use crate::ui::{SshshipApp, bridge, init_bridge, push_host_log, reset_exit_flags, send_cmd};
+use crate::worker::{WorkerCmd, spawn_worker};
 
 fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
@@ -106,6 +106,23 @@ fn translate_event(ev: Event) -> Option<RunEvent> {
         }) => {
             if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
                 return Some(RunEvent::Exit);
+            }
+            // Intercept Ctrl+Y / Ctrl+N globally when a proposal is pending so focused inputs
+            // (which bind Ctrl+Y/Ctrl+N to Emacs yank/next) never swallow approval shortcuts.
+            if matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                && modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT)
+                && !modifiers.contains(KeyModifiers::SHIFT)
+                && bridge().has_pending_proposal.load(Ordering::SeqCst)
+            {
+                if code == KeyCode::Char('y') || code == KeyCode::Char('Y') {
+                    send_cmd(WorkerCmd::ConfirmProposal);
+                    return Some(RunEvent::Redraw);
+                }
+                if code == KeyCode::Char('n') || code == KeyCode::Char('N') {
+                    send_cmd(WorkerCmd::RejectProposal);
+                    return Some(RunEvent::Redraw);
+                }
             }
             let key = key_name(code)?;
             let mut mods = to_modifiers(modifiers);

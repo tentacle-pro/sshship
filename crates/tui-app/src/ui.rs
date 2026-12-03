@@ -70,6 +70,7 @@ pub struct AppBridge {
     pub config_display: Mutex<String>,
     pub app_config_display: Mutex<String>,
     pub exit_requested: AtomicBool,
+    pub has_pending_proposal: AtomicBool,
     pub pending_ssh_alias: Mutex<Option<String>>,
     pub cmd_tx: Mutex<Option<Sender<WorkerCmd>>>,
     pub evt_rx: Mutex<Option<Receiver<WorkerEvent>>>,
@@ -79,10 +80,11 @@ pub struct AppBridge {
 static BRIDGE: OnceLock<AppBridge> = OnceLock::new();
 
 pub fn bridge() -> &'static AppBridge {
-    BRIDGE.get_or_init(|| AppBridge {
+        BRIDGE.get_or_init(|| AppBridge {
         config_display: Mutex::new("~/.ssh/config".to_string()),
         app_config_display: Mutex::new("~/.config/sshship/config.toml".to_string()),
         exit_requested: AtomicBool::new(false),
+        has_pending_proposal: AtomicBool::new(false),
         pending_ssh_alias: Mutex::new(None),
         cmd_tx: Mutex::new(None),
         evt_rx: Mutex::new(None),
@@ -117,6 +119,7 @@ pub fn init_bridge(
     *b.cmd_tx.lock().unwrap() = Some(tx);
     *b.evt_rx.lock().unwrap() = Some(rx);
     b.exit_requested.store(false, Ordering::SeqCst);
+    b.has_pending_proposal.store(false, Ordering::SeqCst);
     *b.pending_ssh_alias.lock().unwrap() = None;
 
     let active_provider = providers
@@ -173,7 +176,7 @@ pub fn reset_exit_flags() {
     *b.pending_ssh_alias.lock().unwrap() = None;
 }
 
-fn send_cmd(cmd: WorkerCmd) {
+pub fn send_cmd(cmd: WorkerCmd) {
     if let Some(tx) = bridge().cmd_tx.lock().unwrap().as_ref() {
         let _ = tx.send(cmd);
     }
@@ -406,12 +409,18 @@ pub fn SshshipApp() -> impl IntoElement {
                         busy.set(is_busy);
                     }
                     WorkerEvent::ProposalChanged(p) => {
+                        bridge()
+                            .has_pending_proposal
+                            .store(p.is_some(), Ordering::SeqCst);
                         proposal.set(p);
                     }
                     WorkerEvent::ProposalWritten {
                         hosts: list,
                         backup_note,
                     } => {
+                        bridge()
+                            .has_pending_proposal
+                            .store(false, Ordering::SeqCst);
                         hosts.set(list);
                         push_entry(ChatEntryKind::Success, backup_note);
                     }
@@ -1412,9 +1421,9 @@ pub fn SshshipApp() -> impl IntoElement {
                                     .flex_col()
                                     .gap_1()
                                     .child(
-                                        // Chat history with semantic styling
+                                        // Chat history with semantic styling & mouse text selection
                                         scroll().flex_1().child(
-                                            view().flex_col().gap_1().child(each(
+                                            view().flex_col().gap_1().selectable(true).child(each(
                                                 move || entries.get(),
                                                 |e| e.id,
                                                 move |item, _| {
@@ -1533,7 +1542,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 )
                                                 .child(
                                                     scroll().h(px(128.0)).child(
-                                                        view().flex_col().children(
+                                                        view().flex_col().selectable(true).children(
                                                             diff_lines.into_iter().map(
                                                                 |(_, line)| {
                                                                     let is_add =
