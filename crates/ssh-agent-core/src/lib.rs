@@ -1,0 +1,97 @@
+//! `ssh-agent-core`: Local-only AI agent orchestration and embedded `ssh_config(5)` Skills for `sshship`.
+
+pub mod agent;
+pub mod client;
+pub mod skills;
+pub mod tools;
+
+pub use agent::{AgentError, AgentEvent, AgentSession, AgentTurnResult};
+pub use client::{
+    ChatMessage, ClientError, DEFAULT_BASE_URL, LlmConfig, OpenAiClient, ToolCall,
+    ToolFunctionCall, is_embedding_model_id, validate_endpoint,
+};
+pub use skills::{SKILLS, SkillEntry, build_system_prompt, get_skill, skill_names};
+pub use tools::{ChangeProposal, ToolExecution, execute_tool, tool_definitions};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_eight_skills_are_embedded_and_non_empty() {
+        assert_eq!(SKILLS.len(), 8);
+        for s in SKILLS {
+            assert!(!s.content.trim().is_empty(), "skill {} is empty", s.name);
+            assert!(get_skill(s.name).is_some());
+        }
+        let prompt = build_system_prompt();
+        assert!(prompt.contains("precedence-and-matching"));
+        assert!(prompt.contains("macos-and-quirks"));
+    }
+
+    #[test]
+    fn local_only_guard_blocks_remote_hosts_by_default() {
+        assert!(validate_endpoint("http://127.0.0.1:1234/v1", false).is_ok());
+        assert!(validate_endpoint("http://localhost:8080/v1", false).is_ok());
+        assert!(validate_endpoint("http://[::1]:1234/v1", false).is_ok());
+
+        let err = validate_endpoint("https://api.openai.com/v1", false).unwrap_err();
+        assert!(matches!(err, ClientError::RemoteEndpointBlocked(_)));
+        assert!(validate_endpoint("https://api.openai.com/v1", true).is_ok());
+    }
+
+    #[test]
+    fn embedding_models_are_filtered_out() {
+        assert!(is_embedding_model_id("text-embedding-nomic-embed-text-v1.5"));
+        assert!(is_embedding_model_id("BAAI/bge-m3"));
+        assert!(!is_embedding_model_id("qwen/qwen3.8-27b"));
+        assert!(!is_embedding_model_id("thinkingmachines/inkling-2-mini"));
+    }
+
+    #[test]
+    fn propose_upsert_host_validates_with_ssh_g_and_generates_diff() {
+        let base = "Host *\n  ServerAliveInterval 60\n";
+        let args = serde_json::json!({
+            "alias": "prod-db",
+            "directives": [
+                { "key": "HostName", "value": "10.0.1.25" },
+                { "key": "User", "value": "deploy" },
+                { "key": "ProxyJump", "value": "bastion-hk" }
+            ]
+        })
+        .to_string();
+
+        let res = execute_tool("propose_upsert_host", &args, base);
+        assert!(res.ok, "expected valid proposal, got: {}", res.output);
+        let proposal = res.proposal.expect("proposal should be produced");
+        assert!(proposal.validation_ok);
+        assert!(proposal.unified_diff.contains("+Host prod-db"));
+        assert!(proposal.unified_diff.contains("+  ProxyJump bastion-hk"));
+        // Inserted before `Host *`
+        let prod_idx = proposal.after_content.find("Host prod-db").unwrap();
+        let star_idx = proposal.after_content.find("Host *").unwrap();
+        assert!(prod_idx < star_idx);
+    }
+
+    #[test]
+    fn propose_invalid_directive_fails_ssh_g_validation() {
+        let args = serde_json::json!({
+            "alias": "bad-host",
+            "directives": [
+                { "key": "MadeUpOption", "value": "yes" }
+            ]
+        })
+        .to_string();
+
+        let res = execute_tool("propose_upsert_host", &args, "");
+        assert!(!res.ok);
+        let proposal = res.proposal.expect("proposal should still carry error info");
+        assert!(!proposal.validation_ok);
+        assert!(
+            proposal
+                .validation_message
+                .to_ascii_lowercase()
+                .contains("madeupoption")
+        );
+    }
+}
