@@ -9,9 +9,11 @@ pub mod safe_io;
 pub mod validator;
 
 pub use bootstrap::{
-    ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, PermissionIssue,
-    audit_startup_permissions, copy_public_key_with_askpass, ensure_ed25519_key,
-    resolve_auth_strategy, sanitize_alias_for_key, sshship_keys_dir, sync_terminfo,
+    ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, KeyImportReceipt,
+    PermissionIssue, audit_startup_permissions, copy_public_key_with_askpass, ensure_ed25519_key,
+    expand_tilde, import_key_to_dir, import_key_to_managed_dir, resolve_auth_strategy,
+    sanitize_alias_for_key, sshship_keys_dir, sync_terminfo, to_tilde_path,
+    validate_managed_key_name,
 };
 pub use cst::{Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MatchBlock};
 pub use diff::unified_diff;
@@ -222,5 +224,82 @@ Host *
 
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn import_key_creates_dir_enforces_perms_and_blocks_traversal() {
+        assert!(validate_managed_key_name("../evil").is_err());
+        assert!(validate_managed_key_name("a/b").is_err());
+        assert!(validate_managed_key_name(".hidden").is_err());
+        assert!(validate_managed_key_name("").is_err());
+        assert_eq!(validate_managed_key_name("id_luzhua").unwrap(), "id_luzhua");
+
+        let base = std::env::temp_dir().join(format!("sshship-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let keys_dir = base.join("sshship").join("keys");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let src_key = src_dir.join("luzhua");
+        let src_pub = src_dir.join("luzhua.pub");
+        std::fs::write(&src_key, "PRIVATE-KEY-CONTENT").unwrap();
+        std::fs::write(&src_pub, "ssh-ed25519 AAAA demo").unwrap();
+
+        let receipt = import_key_to_dir(&src_key, &keys_dir, "id_luzhua", false).unwrap();
+        assert!(receipt.copied_pub);
+        assert_eq!(receipt.target_path, keys_dir.join("id_luzhua"));
+        assert_eq!(
+            std::fs::read_to_string(&receipt.target_path).unwrap(),
+            "PRIVATE-KEY-CONTENT"
+        );
+        assert_eq!(
+            std::fs::read_to_string(keys_dir.join("id_luzhua.pub")).unwrap(),
+            "ssh-ed25519 AAAA demo"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&keys_dir).unwrap().permissions().mode() & 0o777;
+            let key_mode = std::fs::metadata(&receipt.target_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let pub_mode = std::fs::metadata(keys_dir.join("id_luzhua.pub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(key_mode, 0o600);
+            assert_eq!(pub_mode, 0o644);
+        }
+
+        // Second import without overwrite must fail
+        assert!(import_key_to_dir(&src_key, &keys_dir, "id_luzhua", false).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_warns_missing_identity_file_unless_pending() {
+        let missing_path = std::env::temp_dir().join("sshship-nonexistent-key-xyz-99999");
+        let cfg = format!(
+            "Host luzhua\n  HostName 10.0.0.8\n  IdentityFile {}\n  IdentityFile ~/.ssh/id_%r\n",
+            missing_path.display()
+        );
+        let doc = ConfigDocument::parse(&cfg);
+        let warnings = doc.audit_warnings();
+        assert!(
+            warnings.iter().any(|w| w.code == "MISSING_IDENTITY_FILE"),
+            "expected MISSING_IDENTITY_FILE warning, got: {warnings:?}"
+        );
+
+        let cleared = doc.audit_warnings_with_pending_keys(&[missing_path]);
+        assert!(
+            !cleared.iter().any(|w| w.code == "MISSING_IDENTITY_FILE"),
+            "pending key should suppress MISSING_IDENTITY_FILE, got: {cleared:?}"
+        );
     }
 }

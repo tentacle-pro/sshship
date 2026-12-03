@@ -376,11 +376,38 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 Ok(receipt) => {
                     let content = read_config_or_empty(&opts.config_path);
                     let hosts = ConfigDocument::parse(&content).list_hosts();
-                    let backup_note = match (receipt.backup_path, current_lang()) {
-                        (Some(p), Lang::Zh) => format!("已写入配置（备份：{}）", p.display()),
-                        (Some(p), Lang::En) => format!("Config written (backup: {})", p.display()),
-                        (None, Lang::Zh) => "已写入新配置文件（0600 权限）。".to_string(),
-                        (None, Lang::En) => "Created new config file (0600 perms).".to_string(),
+                    let mut notes = Vec::new();
+                    for ki in &receipt.imported_keys {
+                        let pub_note = if ki.copied_pub { " (+ .pub)" } else { "" };
+                        match current_lang() {
+                            Lang::Zh => notes.push(format!(
+                                "已导入密钥 {} (0600{pub_note})",
+                                ki.target_tilde_path
+                            )),
+                            Lang::En => notes.push(format!(
+                                "Imported key {} (0600{pub_note})",
+                                ki.target_tilde_path
+                            )),
+                        }
+                    }
+                    if let Some(cfg) = receipt.config_receipt {
+                        match (cfg.backup_path, current_lang()) {
+                            (Some(p), Lang::Zh) => {
+                                notes.push(format!("已写入配置（备份：{}）", p.display()))
+                            }
+                            (Some(p), Lang::En) => {
+                                notes.push(format!("Config written (backup: {})", p.display()))
+                            }
+                            (None, Lang::Zh) => notes.push("已写入新配置文件（0600 权限）".to_string()),
+                            (None, Lang::En) => {
+                                notes.push("Created new config file (0600 perms)".to_string())
+                            }
+                        }
+                    }
+                    let backup_note = if notes.is_empty() {
+                        t("No changes written.", "无变更写入。").to_string()
+                    } else {
+                        notes.join(" · ")
                     };
                     let _ = evt_tx.send(WorkerEvent::ProposalChanged(None));
                     let _ = evt_tx.send(WorkerEvent::ProposalWritten {

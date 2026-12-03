@@ -1,14 +1,30 @@
 //! Structured OpenAI Tool definitions and safe tool executor (read-only + proposal-only).
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ssh_config_core::{
-    AuditWarning, ConfigDocument, DirectiveSpec, unified_diff, validate_config_str,
+    AuditWarning, ConfigDocument, DirectiveSpec, expand_tilde, sshship_keys_dir, to_tilde_path,
+    unified_diff, validate_config_str, validate_managed_key_name,
 };
 
 use crate::skills::{get_skill, skill_names};
 
-/// A validated candidate change to `~/.ssh/config`. Never written to disk until user confirms.
+/// A validated candidate key import into `~/.config/sshship/keys/<target_name>`.
+/// Never copied until user confirms the proposal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyImportProposal {
+    pub source_path: String,
+    pub target_name: String,
+    pub target_path: String,
+    pub target_tilde_path: String,
+    pub has_pub: bool,
+    pub overwrite: bool,
+}
+
+/// A validated candidate change to `~/.ssh/config` (and/or managed key imports).
+/// Never written to disk until user confirms.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChangeProposal {
     pub summary: String,
@@ -19,6 +35,8 @@ pub struct ChangeProposal {
     pub validation_ok: bool,
     pub validation_message: String,
     pub audit_warnings: Vec<AuditWarning>,
+    #[serde(default)]
+    pub key_imports: Vec<KeyImportProposal>,
 }
 
 /// Pre-filled parameters for the TUI secure host bootstrap wizard (password is NEVER included here).
@@ -172,6 +190,31 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "propose_import_key",
+                "description": "提议将本机已有的 SSH 私钥文件（及同名 .pub 公钥）安全复制到 sshship 受管密钥目录 ~/.config/sshship/keys/<target_name>（确认后自动建 0700 目录并设 0600 权限）。仅生成提案，不直接写盘；目标仅允许受管目录内的单段安全文件名，禁止路径穿越。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "source_path": {
+                            "type": "string",
+                            "description": "已有源私钥路径（支持 ~/，例如 ~/.ssh/luzhua）"
+                        },
+                        "target_name": {
+                            "type": "string",
+                            "description": "目标文件名，仅允许单段文件名 [A-Za-z0-9._-]（例如 id_luzhua），最终路径固定为 ~/.config/sshship/keys/<target_name>"
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": "若目标受管密钥已存在是否允许覆盖，默认 false"
+                        }
+                    },
+                    "required": ["source_path", "target_name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "request_host_bootstrap",
                 "description": "当用户需要接入新主机并存入 macOS 钥匙串、生成独立 ed25519 密钥并 ssh-copy-id 部署公钥时调用。此工具会在 TUI 弹出带掩码密码框的安全向导并预填参数（绝不在此参数中传密码）。",
                 "parameters": {
@@ -192,6 +235,17 @@ pub fn tool_definitions() -> Vec<Value> {
 
 /// Execute a tool call against `current_content` (and optional existing proposal base).
 pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecution {
+    execute_tool_with_pending_keys(name, raw_args, base_content, &[])
+}
+
+/// Execute a tool call with awareness of pending managed key import destinations so
+/// `MISSING_IDENTITY_FILE` warnings are not raised for keys queued in the same proposal.
+pub fn execute_tool_with_pending_keys(
+    name: &str,
+    raw_args: &str,
+    base_content: &str,
+    pending_key_paths: &[PathBuf],
+) -> ToolExecution {
     let args: Value = match serde_json::from_str(if raw_args.trim().is_empty() {
         "{}"
     } else {
@@ -289,6 +343,7 @@ pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecu
                 alias,
                 base_content,
                 &doc,
+                pending_key_paths,
             )
         }
         "propose_update_directives" => {
@@ -324,6 +379,7 @@ pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecu
                 alias,
                 base_content,
                 &doc,
+                pending_key_paths,
             )
         }
         "propose_delete_host" => {
@@ -339,7 +395,98 @@ pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecu
                 "localhost",
                 base_content,
                 &doc,
+                pending_key_paths,
             )
+        }
+        "propose_import_key" => {
+            let Some(raw_source) = args.get("source_path").and_then(Value::as_str) else {
+                return err_exec("缺少参数 `source_path`");
+            };
+            let Some(raw_target_name) = args.get("target_name").and_then(Value::as_str) else {
+                return err_exec("缺少参数 `target_name`");
+            };
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let safe_name = match validate_managed_key_name(raw_target_name) {
+                Ok(name) => name,
+                Err(e) => return err_exec(format!("非法目标密钥文件名: {e}")),
+            };
+
+            let expanded_src = expand_tilde(raw_source.trim());
+            if !expanded_src.is_file() {
+                return err_exec(format!(
+                    "源私钥文件不存在或不是普通文件: {}（展开路径: {}）。请向用户确认正确的私钥路径。",
+                    raw_source.trim(),
+                    expanded_src.display()
+                ));
+            }
+
+            let target_path = sshship_keys_dir().join(&safe_name);
+            if target_path.exists() && !overwrite {
+                return err_exec(format!(
+                    "受管密钥已存在: {}（若确实需要覆盖，请向用户确认后传入 overwrite=true）。",
+                    to_tilde_path(&target_path)
+                ));
+            }
+
+            let source_pub = PathBuf::from(format!("{}.pub", expanded_src.display()));
+            let has_pub = source_pub.is_file();
+            let target_tilde = to_tilde_path(&target_path);
+
+            let key_import = KeyImportProposal {
+                source_path: expanded_src.display().to_string(),
+                target_name: safe_name.clone(),
+                target_path: target_path.display().to_string(),
+                target_tilde_path: target_tilde.clone(),
+                has_pub,
+                overwrite,
+            };
+
+            let doc = ConfigDocument::parse(base_content);
+            let mut all_pending = pending_key_paths.to_vec();
+            all_pending.push(target_path.clone());
+            let audit_warnings = doc.audit_warnings_with_pending_keys(&all_pending);
+
+            let summary = format!(
+                "导入私钥 {} -> {}",
+                to_tilde_path(&expanded_src),
+                target_tilde
+            );
+            let validation_message = format!(
+                "密钥导入预检通过（确认后将自动创建 0700 目录并复制为 0600 权限{}）",
+                if has_pub { "，含 .pub 公钥" } else { "" }
+            );
+
+            let proposal = ChangeProposal {
+                summary,
+                target_host: "localhost".to_string(),
+                before_content: base_content.to_string(),
+                after_content: base_content.to_string(),
+                unified_diff: String::new(),
+                validation_ok: true,
+                validation_message: validation_message.clone(),
+                audit_warnings: audit_warnings.clone(),
+                key_imports: vec![key_import.clone()],
+            };
+
+            let output = json!({
+                "proposal_created": true,
+                "key_import": key_import,
+                "target_identity_file": target_tilde,
+                "validation_ok": true,
+                "validation_message": validation_message,
+                "note": "已将私钥复制操作加入待确认提案（尚未实际复制到磁盘，需用户按 Ctrl+Y 确认后执行）。如果你还需要配置 Host，请接着调用 propose_upsert_host 并将 IdentityFile 设为 target_identity_file。"
+            });
+
+            ToolExecution {
+                output: serde_json::to_string_pretty(&output).unwrap_or_default(),
+                ok: true,
+                proposal: Some(proposal),
+                bootstrap_prefill: None,
+            }
         }
         "request_host_bootstrap" => {
             let Some(alias) = args.get("alias").and_then(Value::as_str) else {
@@ -391,10 +538,11 @@ fn build_proposal(
     sample_host: &str,
     before_content: &str,
     after_doc: &ConfigDocument,
+    pending_key_paths: &[PathBuf],
 ) -> ToolExecution {
     let after_content = after_doc.to_config_string();
     let diff = unified_diff(before_content, &after_content, "ssh/config");
-    let audit_warnings = after_doc.audit_warnings();
+    let audit_warnings = after_doc.audit_warnings_with_pending_keys(pending_key_paths);
 
     let (validation_ok, validation_message) = match validate_config_str(&after_content, sample_host)
     {
@@ -419,6 +567,7 @@ fn build_proposal(
         validation_ok,
         validation_message: validation_message.clone(),
         audit_warnings: audit_warnings.clone(),
+        key_imports: Vec::new(),
     };
 
     let output = json!({

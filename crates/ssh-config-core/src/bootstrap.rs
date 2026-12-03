@@ -42,14 +42,16 @@ impl KeyGenOutcome {
     }
 
     pub fn tilde_path(&self) -> String {
-        let p = self.private_key_path();
-        if let Ok(home) = env::var("HOME")
-            && let Ok(rel) = p.strip_prefix(&home)
-        {
-            return format!("~/{}", rel.display());
-        }
-        p.display().to_string()
+        to_tilde_path(self.private_key_path())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyImportReceipt {
+    pub source_path: PathBuf,
+    pub target_path: PathBuf,
+    pub target_tilde_path: String,
+    pub copied_pub: bool,
 }
 
 #[derive(Debug, Error)]
@@ -66,6 +68,12 @@ pub enum BootstrapError {
     CopyIdFailed(String),
     #[error("terminfo sync failed: {0}")]
     TerminfoFailed(String),
+    #[error("invalid managed key filename `{0}` (must be a single filename with [A-Za-z0-9._-])")]
+    InvalidKeyName(String),
+    #[error("source key file not found or not a regular file: {0}")]
+    SourceKeyNotFound(PathBuf),
+    #[error("managed key already exists at {0} (pass overwrite=true to replace)")]
+    TargetKeyExists(PathBuf),
 }
 
 /// Resolve the authentication strategy for `alias` using the 3-tier priority chain:
@@ -124,6 +132,79 @@ pub fn sshship_keys_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| expand_tilde("~/.config"));
     config_root.join("sshship").join("keys")
+}
+
+/// Validate a single-segment filename for `~/.config/sshship/keys/<name>`.
+/// Rejects path traversal (`..`, `/`, `\`), whitespace, and control characters.
+pub fn validate_managed_key_name(name: &str) -> Result<String, BootstrapError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(BootstrapError::InvalidKeyName(name.to_string()));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Safely copy an existing private key (and optional `.pub` companion) into `~/.config/sshship/keys/<target_name>`.
+/// Automatically creates parent directories with `0700` and enforces `0600` on the private key (`0644` on `.pub`).
+pub fn import_key_to_managed_dir(
+    source_path: &Path,
+    target_name: &str,
+    overwrite: bool,
+) -> Result<KeyImportReceipt, BootstrapError> {
+    let keys_dir = sshship_keys_dir();
+    import_key_to_dir(source_path, &keys_dir, target_name, overwrite)
+}
+
+/// Lower-level helper for importing a key into an explicit target directory (useful for tests).
+pub fn import_key_to_dir(
+    source_path: &Path,
+    keys_dir: &Path,
+    target_name: &str,
+    overwrite: bool,
+) -> Result<KeyImportReceipt, BootstrapError> {
+    let safe_name = validate_managed_key_name(target_name)?;
+    if !source_path.is_file() {
+        return Err(BootstrapError::SourceKeyNotFound(source_path.to_path_buf()));
+    }
+
+    if let Some(parent) = keys_dir.parent() {
+        fs::create_dir_all(parent)?;
+        set_mode(parent, 0o700);
+    }
+    fs::create_dir_all(keys_dir)?;
+    set_mode(keys_dir, 0o700);
+
+    let target_path = keys_dir.join(&safe_name);
+    if target_path.exists() && !overwrite {
+        return Err(BootstrapError::TargetKeyExists(target_path));
+    }
+
+    // Read then write (or copy) and strictly enforce 0600 on the destination private key
+    fs::copy(source_path, &target_path)?;
+    set_mode(&target_path, 0o600);
+
+    let source_pub = PathBuf::from(format!("{}.pub", source_path.display()));
+    let mut copied_pub = false;
+    if source_pub.is_file() {
+        let target_pub = PathBuf::from(format!("{}.pub", target_path.display()));
+        fs::copy(&source_pub, &target_pub)?;
+        set_mode(&target_pub, 0o644);
+        copied_pub = true;
+    }
+
+    Ok(KeyImportReceipt {
+        source_path: source_path.to_path_buf(),
+        target_tilde_path: to_tilde_path(&target_path),
+        target_path,
+        copied_pub,
+    })
 }
 
 /// Ensure a dedicated per-host ed25519 key exists at `~/.config/sshship/keys/id_ed25519_<alias>`.
@@ -381,11 +462,22 @@ pub fn sync_terminfo(
     Ok(term)
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+/// Expand a leading `~/` against `$HOME`.
+pub fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home).join(rest)
     } else {
         PathBuf::from(raw)
     }
+}
+
+/// Convert an absolute path under `$HOME` back to a `~/...` display string.
+pub fn to_tilde_path(p: &Path) -> String {
+    if let Ok(home) = env::var("HOME")
+        && let Ok(rel) = p.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.display());
+    }
+    p.display().to_string()
 }

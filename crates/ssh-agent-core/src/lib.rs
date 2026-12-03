@@ -5,13 +5,16 @@ pub mod client;
 pub mod skills;
 pub mod tools;
 
-pub use agent::{AgentError, AgentEvent, AgentSession, AgentTurnResult};
+pub use agent::{AgentError, AgentEvent, AgentSession, AgentTurnResult, ConfirmReceipt};
 pub use client::{
     ChatMessage, ClientError, DEFAULT_BASE_URL, LlmConfig, OpenAiClient, ToolCall,
     ToolFunctionCall, is_embedding_model_id, validate_endpoint,
 };
 pub use skills::{SKILLS, SkillEntry, build_system_prompt, get_skill, skill_names};
-pub use tools::{BootstrapPrefill, ChangeProposal, ToolExecution, execute_tool, tool_definitions};
+pub use tools::{
+    BootstrapPrefill, ChangeProposal, KeyImportProposal, ToolExecution, execute_tool,
+    execute_tool_with_pending_keys, tool_definitions,
+};
 
 #[cfg(test)]
 mod tests {
@@ -114,5 +117,102 @@ mod tests {
         assert_eq!(prefill.port, "2222");
         assert_eq!(prefill.user, "deploy");
         assert_eq!(prefill.proxy_jump.as_deref(), Some("bastion-hk"));
+    }
+
+    #[test]
+    fn propose_import_key_validates_source_and_suppresses_missing_key_warning() {
+        let base = std::env::temp_dir().join(format!("sshship-agent-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let src_key = base.join("luzhua");
+        let src_pub = base.join("luzhua.pub");
+        std::fs::write(&src_key, "PRIVATE-KEY").unwrap();
+        std::fs::write(&src_pub, "PUBLIC-KEY").unwrap();
+
+        // Missing source must fail
+        let missing = execute_tool(
+            "propose_import_key",
+            &serde_json::json!({
+                "source_path": base.join("no_such_key").display().to_string(),
+                "target_name": "id_luzhua"
+            })
+            .to_string(),
+            "",
+        );
+        assert!(!missing.ok);
+
+        // Path traversal must fail
+        let bad_name = execute_tool(
+            "propose_import_key",
+            &serde_json::json!({
+                "source_path": src_key.display().to_string(),
+                "target_name": "../id_evil"
+            })
+            .to_string(),
+            "",
+        );
+        assert!(!bad_name.ok);
+
+        // Valid key import proposal should succeed without touching disk yet
+        let unique_name = format!("id_test_luzhua_{}", std::process::id());
+        let ok_res = execute_tool(
+            "propose_import_key",
+            &serde_json::json!({
+                "source_path": src_key.display().to_string(),
+                "target_name": unique_name
+            })
+            .to_string(),
+            "",
+        );
+        assert!(ok_res.ok, "unexpected error: {}", ok_res.output);
+        let prop = ok_res.proposal.expect("proposal should be present");
+        assert_eq!(prop.key_imports.len(), 1);
+        let ki = &prop.key_imports[0];
+        assert!(ki.has_pub);
+        assert!(
+            !std::path::Path::new(&ki.target_path).exists(),
+            "proposal must never copy files before user confirmation"
+        );
+
+        // Follow-up host proposal pointing to target_tilde_path should not warn when pending key is passed
+        let host_args = serde_json::json!({
+            "alias": "luzhua",
+            "directives": [
+                { "key": "HostName", "value": "10.0.0.9" },
+                { "key": "User", "value": "root" },
+                { "key": "IdentityFile", "value": ki.target_tilde_path }
+            ]
+        })
+        .to_string();
+
+        let without_pending = execute_tool("propose_upsert_host", &host_args, "");
+        assert!(
+            without_pending
+                .proposal
+                .as_ref()
+                .unwrap()
+                .audit_warnings
+                .iter()
+                .any(|w| w.code == "MISSING_IDENTITY_FILE")
+        );
+
+        let with_pending = execute_tool_with_pending_keys(
+            "propose_upsert_host",
+            &host_args,
+            "",
+            &[std::path::PathBuf::from(&ki.target_path)],
+        );
+        assert!(
+            !with_pending
+                .proposal
+                .as_ref()
+                .unwrap()
+                .audit_warnings
+                .iter()
+                .any(|w| w.code == "MISSING_IDENTITY_FILE")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

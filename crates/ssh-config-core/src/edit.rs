@@ -1,8 +1,11 @@
 //! Safe block-level editing operations and static configuration audits.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::bootstrap::expand_tilde;
 use crate::cst::{Block, ConfigDocument, DirectiveLine, HostBlock, LineItem};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +167,16 @@ impl ConfigDocument {
 
     /// Run static best-practice and security checks on the parsed config.
     pub fn audit_warnings(&self) -> Vec<AuditWarning> {
+        self.audit_warnings_with_pending_keys(&[])
+    }
+
+    /// Run static best-practice, security, and `IdentityFile` disk existence checks.
+    /// Paths listed in `pending_key_paths` (e.g. keys queued for import in the same proposal)
+    /// are treated as satisfied and will not trigger `MISSING_IDENTITY_FILE`.
+    pub fn audit_warnings_with_pending_keys(
+        &self,
+        pending_key_paths: &[PathBuf],
+    ) -> Vec<AuditWarning> {
         let mut warnings = Vec::new();
         let mut seen_catch_all = false;
 
@@ -199,6 +212,33 @@ impl ConfigDocument {
                             h.patterns.join(" ")
                         ),
                     });
+                }
+
+                // Check that referenced IdentityFile paths exist on disk (or are pending import)
+                for item in &h.items {
+                    if let LineItem::Directive(d) = item
+                        && d.key.eq_ignore_ascii_case("IdentityFile")
+                    {
+                        let raw = d.value.trim().trim_matches('"').trim_matches('\'');
+                        if raw.is_empty()
+                            || raw.eq_ignore_ascii_case("none")
+                            || raw.contains('%')
+                            || raw.contains("${")
+                        {
+                            continue;
+                        }
+                        let expanded = expand_tilde(raw);
+                        let is_pending = pending_key_paths.iter().any(|p| p == &expanded);
+                        if !is_pending && !expanded.is_file() {
+                            warnings.push(AuditWarning {
+                                code: "MISSING_IDENTITY_FILE".to_string(),
+                                message: format!(
+                                    "`IdentityFile {raw}` in `Host {}` does not exist on disk.",
+                                    h.patterns.join(" ")
+                                ),
+                            });
+                        }
+                    }
                 }
             }
         }

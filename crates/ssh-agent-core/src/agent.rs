@@ -2,12 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
-use ssh_config_core::{SafeIoError, WriteReceipt, write_config_safely};
+use ssh_config_core::{
+    BootstrapError, ConfigDocument, KeyImportReceipt, SafeIoError, WriteReceipt,
+    import_key_to_managed_dir, write_config_safely,
+};
 use thiserror::Error;
 
 use crate::client::{ChatMessage, ClientError, OpenAiClient};
 use crate::skills::build_system_prompt;
-use crate::tools::{BootstrapPrefill, ChangeProposal, execute_tool, tool_definitions};
+use crate::tools::{
+    BootstrapPrefill, ChangeProposal, execute_tool_with_pending_keys, tool_definitions,
+};
 
 const MAX_TOOL_ROUNDS: usize = 6;
 
@@ -26,6 +31,12 @@ pub struct AgentTurnResult {
     pub proposal: Option<ChangeProposal>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ConfirmReceipt {
+    pub config_receipt: Option<WriteReceipt>,
+    pub imported_keys: Vec<KeyImportReceipt>,
+}
+
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error("LLM client error: {0}")]
@@ -36,6 +47,8 @@ pub enum AgentError {
     InvalidProposal(String),
     #[error("safe write failed: {0}")]
     SafeIo(#[from] SafeIoError),
+    #[error("managed key import failed: {0}")]
+    KeyImport(#[from] BootstrapError),
     #[error("agent exceeded maximum tool rounds ({MAX_TOOL_ROUNDS}) without final response")]
     MaxToolRoundsExceeded,
 }
@@ -110,22 +123,36 @@ impl AgentSession {
                     .map(|p| p.after_content.as_str())
                     .unwrap_or(self.current_content.as_str());
 
-                let exec = execute_tool(&call.function.name, &call.function.arguments, working_base);
+                let pending_key_paths: Vec<PathBuf> = self
+                    .pending_proposal
+                    .as_ref()
+                    .map(|p| {
+                        p.key_imports
+                            .iter()
+                            .map(|k| PathBuf::from(&k.target_path))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let exec = execute_tool_with_pending_keys(
+                    &call.function.name,
+                    &call.function.arguments,
+                    working_base,
+                    &pending_key_paths,
+                );
                 on_event(AgentEvent::ToolResult {
                     name: call.function.name.clone(),
                     ok: exec.ok,
                 });
 
-                if let Some(mut proposal) = exec.proposal {
-                    // Always diff against the real on-disk `current_content` so the user sees the full net diff
-                    proposal.before_content = self.current_content.clone();
-                    proposal.unified_diff = ssh_config_core::unified_diff(
+                if let Some(new_prop) = exec.proposal {
+                    let merged = merge_proposals(
+                        self.pending_proposal.as_ref(),
+                        new_prop,
                         &self.current_content,
-                        &proposal.after_content,
-                        "ssh/config",
                     );
-                    on_event(AgentEvent::ProposalReady(proposal.clone()));
-                    self.pending_proposal = Some(proposal);
+                    on_event(AgentEvent::ProposalReady(merged.clone()));
+                    self.pending_proposal = Some(merged);
                 }
 
                 if let Some(prefill) = exec.bootstrap_prefill {
@@ -141,7 +168,8 @@ impl AgentSession {
     }
 
     /// Persist the pending validated proposal safely after explicit user confirmation.
-    pub fn confirm_proposal(&mut self, backup_dir: &Path) -> Result<WriteReceipt, AgentError> {
+    /// Executes queued managed key imports first (`0700` dir, `0600` private key), then writes `~/.ssh/config` if modified.
+    pub fn confirm_proposal(&mut self, backup_dir: &Path) -> Result<ConfirmReceipt, AgentError> {
         let proposal = self
             .pending_proposal
             .as_ref()
@@ -153,16 +181,34 @@ impl AgentSession {
             ));
         }
 
-        let receipt = write_config_safely(
-            &self.config_path,
-            backup_dir,
-            &proposal.after_content,
-            &proposal.target_host,
-        )?;
+        let mut imported_keys = Vec::with_capacity(proposal.key_imports.len());
+        for ki in &proposal.key_imports {
+            let receipt = import_key_to_managed_dir(
+                Path::new(&ki.source_path),
+                &ki.target_name,
+                ki.overwrite,
+            )?;
+            imported_keys.push(receipt);
+        }
 
-        self.current_content = proposal.after_content.clone();
+        let config_receipt = if proposal.after_content != self.current_content {
+            let receipt = write_config_safely(
+                &self.config_path,
+                backup_dir,
+                &proposal.after_content,
+                &proposal.target_host,
+            )?;
+            self.current_content = proposal.after_content.clone();
+            Some(receipt)
+        } else {
+            None
+        };
+
         self.pending_proposal = None;
-        Ok(receipt)
+        Ok(ConfirmReceipt {
+            config_receipt,
+            imported_keys,
+        })
     }
 
     /// Discard the pending proposal when the user rejects it.
@@ -173,4 +219,58 @@ impl AgentSession {
             ));
         }
     }
+}
+
+/// Merge an incoming `ChangeProposal` with an existing pending proposal in the same session,
+/// keeping cumulative `key_imports`, full net Unified Diff against on-disk content, and
+/// accurate `audit_warnings` (suppressing `MISSING_IDENTITY_FILE` for queued key imports).
+fn merge_proposals(
+    existing: Option<&ChangeProposal>,
+    mut incoming: ChangeProposal,
+    on_disk_content: &str,
+) -> ChangeProposal {
+    let mut merged_keys = existing
+        .map(|p| p.key_imports.clone())
+        .unwrap_or_default();
+    for ki in incoming.key_imports.drain(..) {
+        if let Some(slot) = merged_keys
+            .iter_mut()
+            .find(|k| k.target_name == ki.target_name)
+        {
+            *slot = ki;
+        } else {
+            merged_keys.push(ki);
+        }
+    }
+
+    if let Some(prev) = existing {
+        let incoming_only_key_import =
+            incoming.after_content == prev.after_content && !merged_keys.is_empty();
+        if incoming_only_key_import {
+            incoming.target_host = prev.target_host.clone();
+            incoming.validation_ok = prev.validation_ok;
+            if prev.after_content != on_disk_content {
+                incoming.validation_message = prev.validation_message.clone();
+            }
+        }
+        if !prev.summary.is_empty() && !incoming.summary.is_empty() && prev.summary != incoming.summary {
+            incoming.summary = format!("{} + {}", prev.summary, incoming.summary);
+        }
+    }
+
+    incoming.before_content = on_disk_content.to_string();
+    incoming.unified_diff = if incoming.after_content != on_disk_content {
+        ssh_config_core::unified_diff(on_disk_content, &incoming.after_content, "ssh/config")
+    } else {
+        String::new()
+    };
+
+    let pending_key_paths: Vec<PathBuf> = merged_keys
+        .iter()
+        .map(|k| PathBuf::from(&k.target_path))
+        .collect();
+    let doc = ConfigDocument::parse(&incoming.after_content);
+    incoming.audit_warnings = doc.audit_warnings_with_pending_keys(&pending_key_paths);
+    incoming.key_imports = merged_keys;
+    incoming
 }

@@ -1952,24 +1952,34 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 format!("✕ {}", p.validation_message)
                                             };
                                             let ok = p.validation_ok;
-                                            let diff_lines: Vec<(usize, String)> =
-                                                if p.unified_diff.trim().is_empty() {
-                                                    vec![(
-                                                        0,
-                                                        tr(
-                                                            lang.get(),
-                                                            "(no text diff)",
-                                                            "(无文本差异)",
-                                                        )
-                                                        .to_string(),
-                                                    )]
-                                                } else {
-                                                    p.unified_diff
-                                                        .lines()
-                                                        .enumerate()
-                                                        .map(|(i, l)| (i, l.to_string()))
-                                                        .collect()
-                                                };
+                                            let mut diff_lines: Vec<(usize, String)> = Vec::new();
+                                            for ki in &p.key_imports {
+                                                let pub_tag = if ki.has_pub { " + .pub" } else { "" };
+                                                let line = format!(
+                                                    "+ [KEY IMPORT] {} -> {} (0600{pub_tag})",
+                                                    ki.source_path, ki.target_tilde_path
+                                                );
+                                                diff_lines.push((diff_lines.len(), line));
+                                            }
+                                            for w in &p.audit_warnings {
+                                                let line = format!("! [{}] {}", w.code, w.message);
+                                                diff_lines.push((diff_lines.len(), line));
+                                            }
+                                            if !p.unified_diff.trim().is_empty() {
+                                                for l in p.unified_diff.lines() {
+                                                    diff_lines.push((diff_lines.len(), l.to_string()));
+                                                }
+                                            } else if diff_lines.is_empty() {
+                                                diff_lines.push((
+                                                    0,
+                                                    tr(
+                                                        lang.get(),
+                                                        "(no text diff)",
+                                                        "(无文本差异)",
+                                                    )
+                                                    .to_string(),
+                                                ));
+                                            }
                                             view()
                                                 .flex_col()
                                                 .border_1()
@@ -2029,9 +2039,10 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                             && !line
                                                                                 .starts_with("+++");
                                                                     let is_del =
-                                                                        line.starts_with('-')
+                                                                        (line.starts_with('-')
                                                                             && !line
-                                                                                .starts_with("---");
+                                                                                .starts_with("---"))
+                                                                            || line.starts_with("! [");
                                                                     let is_hdr =
                                                                         line.starts_with("@@");
                                                                     text(line).text_color(move || {
