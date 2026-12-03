@@ -424,6 +424,9 @@ pub fn SshshipApp() -> impl IntoElement {
                         connected.set(ok);
                         models.set(list);
                         active_model.set(am);
+                        if ok {
+                            form_error.set(None);
+                        }
                     }
                     WorkerEvent::ModelsLoaded {
                         models: list,
@@ -501,6 +504,11 @@ pub fn SshshipApp() -> impl IntoElement {
                         push_entry(ChatEntryKind::Success, backup_note);
                     }
                     WorkerEvent::Error(err) => {
+                        if active_pane.get() == ActivePane::Settings {
+                            form_error.set(Some(err.clone()));
+                        } else if active_pane.get() == ActivePane::Bootstrap {
+                            boot_error.set(Some(err.clone()));
+                        }
                         push_entry(ChatEntryKind::Error, err);
                     }
                 }
@@ -1084,10 +1092,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 move |item, _| {
                                                     let idx = item.get().0;
                                                     view()
-                                                        .flex_row()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .px_1()
+                                                        .flex_col()
                                                         .border_1()
                                                         .border_color(move || {
                                                             if provider_idx.get() == idx {
@@ -1096,7 +1101,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                 theme().border
                                                             }
                                                         })
-                                                        .child(text(move || {
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .px_1()
+                                                                .child(text(move || {
                                                             let (i, p) = item.get();
                                                             let cur = if provider_idx.get() == i {
                                                                 "● "
@@ -1127,6 +1138,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                 .primary_foreground
                                                                         })
                                                                         .on_press(move || {
+                                                                            form_error.set(None);
                                                                             send_cmd(
                                                                                 WorkerCmd::SwitchProvider(
                                                                                     idx,
@@ -1292,78 +1304,54 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                             }))
                                                                     },
                                                                 )),
+                                                        ),
                                                         )
+                                                        .child(when(
+                                                            move || {
+                                                                provider_idx.get() == idx
+                                                                    && !models.get().is_empty()
+                                                            },
+                                                            move || {
+                                                                view().flex_col().pl_3().pb_1().child(
+                                                                    each(
+                                                                        move || models.get(),
+                                                                        |m| m.clone(),
+                                                                        move |m_item, _| {
+                                                                            let model_id =
+                                                                                m_item.get();
+                                                                            let model_click =
+                                                                                model_id.clone();
+                                                                            view()
+                                                                                .px_1()
+                                                                                .on_press(move || {
+                                                                                    send_cmd(
+                                                                                        WorkerCmd::SelectModel(
+                                                                                            model_click.clone(),
+                                                                                        ),
+                                                                                    );
+                                                                                })
+                                                                                .child(text(
+                                                                                    move || {
+                                                                                        let m =
+                                                                                            m_item
+                                                                                                .get();
+                                                                                        let mark =
+                                                                                            if active_model.get() == m {
+                                                                                                "☑"
+                                                                                            } else {
+                                                                                                "☐"
+                                                                                            };
+                                                                                        format!("  {mark} {m}")
+                                                                                    },
+                                                                                ))
+                                                                        },
+                                                                    ),
+                                                                )
+                                                            },
+                                                        ))
                                                 },
                                             )),
                                         ),
-                                    )
-                                    .child(
-                                        // Active provider's discovered chat models checklist
-                                        view()
-                                            .flex_col()
-                                            .gap_1()
-                                            .border_t_1()
-                                            .border_color(move || theme().border)
-                                            .pt_1()
-                                            .child(
-                                                text(move || {
-                                                    format!(
-                                                        "{} [{}] ({})",
-                                                        tr(
-                                                            lang.get(),
-                                                            "Available Models for",
-                                                            "当前可用模型"
-                                                        ),
-                                                        active_provider.get(),
-                                                        models.get().len()
-                                                    )
-                                                })
-                                                .text_color(move || theme().primary),
-                                            )
-                                            .child(when(
-                                                move || models.get().is_empty(),
-                                                move || {
-                                                    text(move || {
-                                                        tr(
-                                                            lang.get(),
-                                                            "No chat models loaded yet — click [Use] or [Save & Connect] to fetch.",
-                                                            "暂无模型列表 — 点击上方 [启用] 或下方 [保存并连接] 后自动拉取。",
-                                                        )
-                                                    })
-                                                    .text_color(move || theme().muted_foreground)
-                                                },
-                                            ))
-                                            .child(
-                                                scroll().h(px(80.0)).child(
-                                                    view().flex_col().child(each(
-                                                        move || models.get(),
-                                                        |m| m.clone(),
-                                                        move |item, _| {
-                                                            let model_id = item.get();
-                                                            let model_for_click = model_id.clone();
-                                                            view()
-                                                                .px_1()
-                                                                .on_press(move || {
-                                                                    send_cmd(
-                                                                        WorkerCmd::SelectModel(
-                                                                            model_for_click.clone(),
-                                                                        ),
-                                                                    );
-                                                                })
-                                                                .child(text(move || {
-                                                                    let m = item.get();
-                                                                    let mark =
-                                                                        if active_model.get() == m {
-                                                                            "☑"
-                                                                        } else {
-                                                                            "☐"
-                                                                        };
-                                                                    format!("{mark} {m}")
-                                                                }))
-                                                        },
-                                                    )),
-                                                ),
-                                            ),
                                     )
                                     .child(
                                         // Add/Update Provider Form
