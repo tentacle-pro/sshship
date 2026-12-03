@@ -261,6 +261,20 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
             }
             WorkerCmd::SelectModel(model) => {
                 session.client_mut().set_model(model.clone());
+                if let Some(p) = providers.get_mut(active_idx) {
+                    p.default_model = Some(model.clone());
+                    let new_cfg = AppConfig {
+                        default_provider: p.name.clone(),
+                        ssh_config_path: opts.saved_ssh_config_path.clone(),
+                        exit_on_disconnect: opts.exit_on_disconnect,
+                        providers: providers.clone(),
+                    };
+                    let _ = save_config(&opts.app_config_path, &new_cfg);
+                    let _ = evt_tx.send(WorkerEvent::ProvidersUpdated {
+                        providers: providers.clone(),
+                        active_idx,
+                    });
+                }
                 let _ = evt_tx.send(WorkerEvent::ModelsLoaded {
                     models: discovered_models.clone(),
                     active: model.clone(),

@@ -301,6 +301,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let chat_draft = signal(String::new());
 
     // Provider settings form drafts
+    let form_editing_name = signal(Option::<String>::None);
     let form_name = signal(String::new());
     let form_url = signal("http://127.0.0.1:1234/v1".to_string());
     let form_key = signal(String::new());
@@ -606,6 +607,15 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
+    let reset_provider_form = move || {
+        form_editing_name.set(None);
+        form_name.set(String::new());
+        form_url.set("http://127.0.0.1:1234/v1".to_string());
+        form_key.set(String::new());
+        form_model.set(String::new());
+        form_error.set(None);
+    };
+
     let submit_new_provider = move || {
         form_error.set(None);
         let name = form_name.get().trim().to_string();
@@ -620,24 +630,32 @@ pub fn SshshipApp() -> impl IntoElement {
             form_error.set(Some(msg));
             return;
         }
-        let api_key = {
-            let k = form_key.get().trim().to_string();
-            if k.is_empty() { None } else { Some(k) }
+        let mut list = providers.get();
+        let existing_idx = list.iter().position(|p| p.name == name);
+
+        let typed_key = form_key.get().trim().to_string();
+        let (api_key, api_key_env) = if !typed_key.is_empty() {
+            (Some(typed_key), None)
+        } else if let Some(pos) = existing_idx {
+            // Keep existing key/env when editing and leaving API Key blank
+            (list[pos].api_key.clone(), list[pos].api_key_env.clone())
+        } else {
+            (None, None)
         };
+
         let default_model = {
             let m = form_model.get().trim().to_string();
             if m.is_empty() { None } else { Some(m) }
         };
 
-        let mut list = providers.get();
         let profile = ProviderProfile {
             name: name.clone(),
             base_url,
             api_key,
-            api_key_env: None,
+            api_key_env,
             default_model,
         };
-        let target_idx = if let Some(pos) = list.iter().position(|p| p.name == name) {
+        let target_idx = if let Some(pos) = existing_idx {
             list[pos] = profile;
             pos
         } else {
@@ -645,14 +663,11 @@ pub fn SshshipApp() -> impl IntoElement {
             list.len() - 1
         };
 
-        form_name.set(String::new());
-        form_key.set(String::new());
-        form_model.set(String::new());
+        reset_provider_form();
         send_cmd(WorkerCmd::SaveProviders {
             providers: list,
             active_idx: target_idx,
         });
-        focus_chat();
     };
 
     let submit_bootstrap = move || {
@@ -812,14 +827,6 @@ pub fn SshshipApp() -> impl IntoElement {
                                     theme().muted_foreground
                                 }
                             }),
-                        )
-                        .child(
-                            view()
-                                .px_1()
-                                .bg(move || theme().secondary)
-                                .text_color(move || theme().secondary_foreground)
-                                .on_press(cycle_model)
-                                .child(text(move || tr(lang.get(), "[Model]", "[模型]"))),
                         )
                         .child(
                             view()
@@ -1143,6 +1150,53 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                 .secondary_foreground
                                                                         })
                                                                         .on_press(move || {
+                                                                            if let Some(p) =
+                                                                                providers
+                                                                                    .get()
+                                                                                    .get(idx)
+                                                                                    .cloned()
+                                                                            {
+                                                                                form_editing_name
+                                                                                    .set(Some(
+                                                                                        p.name
+                                                                                            .clone(
+                                                                                            ),
+                                                                                    ));
+                                                                                form_name
+                                                                                    .set(p.name);
+                                                                                form_url.set(
+                                                                                    p.base_url,
+                                                                                );
+                                                                                form_key.set(
+                                                                                    String::new(),
+                                                                                );
+                                                                                form_model.set(
+                                                                                    p.default_model
+                                                                                        .unwrap_or_default(),
+                                                                                );
+                                                                                form_error
+                                                                                    .set(None);
+                                                                            }
+                                                                        })
+                                                                        .child(text(move || {
+                                                                            tr(
+                                                                                lang.get(),
+                                                                                "[Edit]",
+                                                                                "[编辑]",
+                                                                            )
+                                                                        })),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .px_1()
+                                                                        .bg(move || {
+                                                                            theme().secondary
+                                                                        })
+                                                                        .text_color(move || {
+                                                                            theme()
+                                                                                .secondary_foreground
+                                                                        })
+                                                                        .on_press(move || {
                                                                             let mut list =
                                                                                 providers.get();
                                                                             if list.len() > 1
@@ -1171,7 +1225,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                         ),
                                     )
                                     .child(
-                                        // Add/Update Provider Form
+                                        // Active provider's discovered chat models checklist
                                         view()
                                             .flex_col()
                                             .gap_1()
@@ -1180,11 +1234,86 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .pt_1()
                                             .child(
                                                 text(move || {
-                                                    tr(
-                                                        lang.get(),
-                                                        "Add / Update Provider (same name overwrites):",
-                                                        "新增 / 覆盖后端（同名覆盖）：",
+                                                    format!(
+                                                        "{} [{}] ({})",
+                                                        tr(
+                                                            lang.get(),
+                                                            "Available Models for",
+                                                            "当前可用模型"
+                                                        ),
+                                                        active_provider.get(),
+                                                        models.get().len()
                                                     )
+                                                })
+                                                .text_color(move || theme().primary),
+                                            )
+                                            .child(when(
+                                                move || models.get().is_empty(),
+                                                move || {
+                                                    text(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "No chat models loaded yet — click [Use] or [Save & Connect] to fetch.",
+                                                            "暂无模型列表 — 点击上方 [启用] 或下方 [保存并连接] 后自动拉取。",
+                                                        )
+                                                    })
+                                                    .text_color(move || theme().muted_foreground)
+                                                },
+                                            ))
+                                            .child(
+                                                scroll().h(px(80.0)).child(
+                                                    view().flex_col().child(each(
+                                                        move || models.get(),
+                                                        |m| m.clone(),
+                                                        move |item, _| {
+                                                            let model_id = item.get();
+                                                            let model_for_click = model_id.clone();
+                                                            view()
+                                                                .px_1()
+                                                                .on_press(move || {
+                                                                    send_cmd(
+                                                                        WorkerCmd::SelectModel(
+                                                                            model_for_click.clone(),
+                                                                        ),
+                                                                    );
+                                                                })
+                                                                .child(text(move || {
+                                                                    let m = item.get();
+                                                                    let mark =
+                                                                        if active_model.get() == m {
+                                                                            "☑"
+                                                                        } else {
+                                                                            "☐"
+                                                                        };
+                                                                    format!("{mark} {m}")
+                                                                }))
+                                                        },
+                                                    )),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        // Add/Update Provider Form
+                                        view()
+                                            .flex_col()
+                                            .gap_1()
+                                            .border_t_1()
+                                            .border_color(move || theme().border)
+                                            .pt_1()
+                                            .child(
+                                                text(move || match (lang.get(), form_editing_name.get()) {
+                                                    (Lang::Zh, Some(name)) => format!(
+                                                        "编辑后端 `{name}`（API Key 留空则保留原值）："
+                                                    ),
+                                                    (Lang::En, Some(name)) => format!(
+                                                        "Editing `{name}` (leave API Key blank to keep existing):"
+                                                    ),
+                                                    (Lang::Zh, None) => {
+                                                        "新增模型提供商（同名将覆盖）：".to_string()
+                                                    }
+                                                    (Lang::En, None) => {
+                                                        "Add Provider (same name overwrites):".to_string()
+                                                    }
                                                 })
                                                 .text_color(move || theme().primary),
                                             )
@@ -1292,6 +1421,22 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                     lang.get(),
                                                                     "[Save & Connect]",
                                                                     "[保存并连接]",
+                                                                )
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        view()
+                                                            .px_2()
+                                                            .bg(move || theme().secondary)
+                                                            .text_color(move || {
+                                                                theme().secondary_foreground
+                                                            })
+                                                            .on_press(reset_provider_form)
+                                                            .child(text(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "[Reset]",
+                                                                    "[清空]",
                                                                 )
                                                             })),
                                                     ),
