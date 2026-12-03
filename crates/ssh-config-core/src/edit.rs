@@ -241,7 +241,7 @@ impl ConfigDocument {
                     }
                 }
 
-                // Check for circular ProxyJump chains on concrete host blocks
+                // Check for circular ProxyJump chains and missing ProxyJump targets on concrete host blocks
                 if !h.is_catch_all_wildcard()
                     && let Some(primary) = h.patterns.first()
                     && !primary.contains('*')
@@ -254,6 +254,14 @@ impl ConfigDocument {
                             code: "PROXY_JUMP_CYCLE".to_string(),
                             message: format!(
                                 "Circular `ProxyJump` detected for `Host {primary}`: {cycle}."
+                            ),
+                        });
+                    }
+                    for missing in chain.missing_hops {
+                        warnings.push(AuditWarning {
+                            code: "MISSING_PROXY_JUMP_HOST".to_string(),
+                            message: format!(
+                                "`ProxyJump` hop `{missing}` referenced by `Host {primary}` is not defined in config (may have been deleted)."
                             ),
                         });
                     }

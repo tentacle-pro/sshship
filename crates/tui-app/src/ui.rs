@@ -2285,6 +2285,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                         ConfigDocument::parse(&raw).resolve_jump_chain(&alias);
                                     let cur_lang = lang.get();
                                     let has_cycle = chain.cycle_error.is_some();
+                                    let has_missing = !chain.missing_hops.is_empty();
+                                    let has_error = has_cycle || has_missing;
                                     let hop_count = chain.hops.len().saturating_sub(1);
 
                                     let header = if has_cycle {
@@ -2294,6 +2296,16 @@ pub fn SshshipApp() -> impl IntoElement {
                                             "✕ 跳转路径 · 检测到回环",
                                         )
                                         .to_string()
+                                    } else if has_missing {
+                                        match cur_lang {
+                                            Lang::Zh => {
+                                                format!("✕ 跳转路径 · {hop_count} 跳（缺失主机配置）")
+                                            }
+                                            Lang::En => format!(
+                                                "✕ JUMP PATH · {hop_count} {} (missing host)",
+                                                if hop_count == 1 { "hop" } else { "hops" }
+                                            ),
+                                        }
                                     } else if chain.has_jump {
                                         match cur_lang {
                                             Lang::Zh => format!("跳转路径 · {hop_count} 跳"),
@@ -2308,7 +2320,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                     };
 
                                     let mut rows: Vec<(String, u8)> = Vec::new();
-                                    // tone: 0 = muted, 1 = normal, 2 = primary (target), 3 = destructive (cycle)
+                                    // tone: 0 = muted, 1 = normal, 2 = primary (target), 3 = destructive (cycle / missing)
                                     rows.push((
                                         tr(cur_lang, "Local", "本机").to_string(),
                                         0,
@@ -2321,17 +2333,21 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .as_deref()
                                             .map(|e| format!(" ({e})"))
                                             .unwrap_or_default();
+                                        let is_missing_hop =
+                                            !hop.is_target && !hop.is_defined && !hop.is_literal_host;
                                         let tag = if hop.is_cycle_node {
                                             tr(cur_lang, " [LOOP]", " [回环]")
                                         } else if hop.is_target {
                                             tr(cur_lang, " [target]", " [当前主机]")
+                                        } else if is_missing_hop {
+                                            tr(cur_lang, " [missing in config]", " [未在配置中找到]")
                                         } else if !hop.is_defined {
-                                            tr(cur_lang, " [external]", " [外部]")
+                                            tr(cur_lang, " [literal]", " [直连地址]")
                                         } else {
                                             ""
                                         };
                                         let line = format!("{indent}└─▶ {}{ep}{tag}", hop.alias);
-                                        let tone = if hop.is_cycle_node {
+                                        let tone = if hop.is_cycle_node || is_missing_hop {
                                             3
                                         } else if hop.is_target {
                                             2
@@ -2349,6 +2365,19 @@ pub fn SshshipApp() -> impl IntoElement {
                                         rows.push((msg, 3));
                                     }
 
+                                    if !chain.missing_hops.is_empty() {
+                                        let joined = chain.missing_hops.join(", ");
+                                        let msg = match cur_lang {
+                                            Lang::Zh => format!(
+                                                "✕ 跳板主机未在配置中找到（可能已删除）: {joined}"
+                                            ),
+                                            Lang::En => format!(
+                                                "✕ Jump host not found in config (deleted?): {joined}"
+                                            ),
+                                        };
+                                        rows.push((msg, 3));
+                                    }
+
                                     if let Some(cmd) = &chain.proxy_command {
                                         rows.push((format!("ProxyCommand: {cmd}"), 0));
                                     }
@@ -2360,7 +2389,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                             text(header)
                                                 .whitespace_nowrap()
                                                 .text_color(move || {
-                                                    if has_cycle {
+                                                    if has_error {
                                                         theme().destructive
                                                     } else if is_jump {
                                                         theme().primary

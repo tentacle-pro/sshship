@@ -359,6 +359,26 @@ Host target-none
             Some("jumpuser@1.2.3.4:2200")
         );
         assert!(!comma.hops[1].is_defined);
+        assert_eq!(comma.missing_hops, vec!["external-gw"]);
+
+        // Literal IP / FQDN hop should not be flagged as missing config alias
+        let literal_cfg = "\
+Host target-ip-jump
+  HostName 10.0.4.5
+  ProxyJump ops@198.51.100.10:2222,jump.example.com
+";
+        let literal_doc = ConfigDocument::parse(literal_cfg);
+        let lit_chain = literal_doc.resolve_jump_chain("target-ip-jump");
+        assert!(lit_chain.missing_hops.is_empty());
+        assert!(lit_chain.hops[0].is_literal_host);
+        assert!(lit_chain.hops[1].is_literal_host);
+
+        // Audit catches missing ProxyJump alias
+        let audit = doc.audit_warnings();
+        assert!(
+            audit.iter().any(|w| w.code == "MISSING_PROXY_JUMP_HOST" && w.message.contains("external-gw")),
+            "expected MISSING_PROXY_JUMP_HOST for external-gw, got: {audit:?}"
+        );
 
         // ProxyJump none
         let none_jump = doc.resolve_jump_chain("target-none");

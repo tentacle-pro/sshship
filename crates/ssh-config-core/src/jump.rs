@@ -17,6 +17,8 @@ pub struct JumpHop {
     pub endpoint: Option<String>,
     /// Whether this hop matched a non-catch-all `Host` block in `~/.ssh/config`.
     pub is_defined: bool,
+    /// Whether this hop's alias looks like a literal IP or FQDN rather than a config alias.
+    pub is_literal_host: bool,
     /// Whether this hop is the final destination host.
     pub is_target: bool,
     /// Whether this hop triggered a detected `ProxyJump` cycle.
@@ -35,6 +37,8 @@ pub struct JumpChain {
     pub proxy_command: Option<String>,
     /// Human-readable cycle description when a circular `ProxyJump` is detected.
     pub cycle_error: Option<String>,
+    /// Jump hop aliases in this chain that are not defined in `~/.ssh/config` (e.g. deleted hosts).
+    pub missing_hops: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +65,12 @@ impl ConfigDocument {
         }
 
         let has_jump = !hops.is_empty();
+        let mut missing_hops = Vec::new();
+        for hop in &hops {
+            if !hop.is_defined && !hop.is_literal_host && !missing_hops.contains(&hop.alias) {
+                missing_hops.push(hop.alias.clone());
+            }
+        }
         hops.push(JumpHop {
             alias: alias.to_string(),
             raw_spec: alias.to_string(),
@@ -70,6 +80,7 @@ impl ConfigDocument {
                 target_meta.port.as_deref(),
             ),
             is_defined: target_meta.is_defined,
+            is_literal_host: is_literal_address(alias),
             is_target: true,
             is_cycle_node: false,
         });
@@ -80,6 +91,7 @@ impl ConfigDocument {
             has_jump,
             proxy_command: target_meta.proxy_command,
             cycle_error,
+            missing_hops,
         }
     }
 
@@ -122,6 +134,7 @@ impl ConfigDocument {
                     *cycle_error = Some(chain_str);
                 }
                 let meta = self.resolve_host_meta(&hop_host);
+                let is_literal = is_literal_address(&hop_host);
                 hops.push(JumpHop {
                     alias: hop_host,
                     raw_spec: raw_entry.to_string(),
@@ -131,6 +144,7 @@ impl ConfigDocument {
                         spec_port.as_deref().or(meta.port.as_deref()),
                     ),
                     is_defined: meta.is_defined,
+                    is_literal_host: is_literal,
                     is_target: false,
                     is_cycle_node: true,
                 });
@@ -144,6 +158,7 @@ impl ConfigDocument {
                 stack.pop();
             }
 
+            let is_literal = is_literal_address(&hop_host);
             hops.push(JumpHop {
                 alias: hop_host,
                 raw_spec: raw_entry.to_string(),
@@ -153,6 +168,7 @@ impl ConfigDocument {
                     spec_port.as_deref().or(meta.port.as_deref()),
                 ),
                 is_defined: meta.is_defined,
+                is_literal_host: is_literal,
                 is_target: false,
                 is_cycle_node: false,
             });
@@ -292,4 +308,10 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Returns true when `host` looks like a literal IP address or FQDN (e.g. `10.0.0.1`, `::1`, `jump.example.com`)
+/// rather than a short `~/.ssh/config` host alias.
+fn is_literal_address(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>().is_ok() || host.contains('.')
 }
