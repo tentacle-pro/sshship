@@ -686,6 +686,7 @@ fn run_host_bootstrap(
                 };
                 let _ = evt_tx.send(WorkerEvent::SuccessLog(ok_msg));
 
+                let mut key_deployed = false;
                 if has_password {
                     if let Ok(exe) = std::env::current_exe() {
                         let copy_msg = match current_lang() {
@@ -709,6 +710,7 @@ fn run_host_bootstrap(
                             &account,
                         ) {
                             Ok(_) => {
+                                key_deployed = true;
                                 let _ = evt_tx.send(WorkerEvent::SuccessLog(
                                     t("ssh-copy-id succeeded!", "ssh-copy-id 公钥部署成功！")
                                         .to_string(),
@@ -716,9 +718,11 @@ fn run_host_bootstrap(
                             }
                             Err(e) => {
                                 let msg = match current_lang() {
-                                    Lang::Zh => format!("ssh-copy-id 失败（仍将继续写入配置）: {e}"),
+                                    Lang::Zh => format!(
+                                        "ssh-copy-id 失败（未写入未部署的 IdentityFile，请检查密码或服务器是否开启密码登录）: {e}"
+                                    ),
                                     Lang::En => format!(
-                                        "ssh-copy-id failed (still writing host config): {e}"
+                                        "ssh-copy-id failed (skipped writing undeployed IdentityFile; check password or server PasswordAuthentication): {e}"
                                     ),
                                 };
                                 let _ = evt_tx.send(WorkerEvent::Error(msg));
@@ -726,6 +730,7 @@ fn run_host_bootstrap(
                         }
                     }
                 } else {
+                    key_deployed = true;
                     let _ = evt_tx.send(WorkerEvent::SystemLog(
                         t(
                             "No password entered; skipped ssh-copy-id.",
@@ -735,7 +740,9 @@ fn run_host_bootstrap(
                     ));
                 }
 
-                identity_tilde = Some(tilde);
+                if key_deployed {
+                    identity_tilde = Some(tilde);
+                }
             }
             Err(e) => {
                 let msg = match current_lang() {

@@ -379,6 +379,10 @@ pub fn copy_public_key_with_askpass(
         .arg("-o")
         .arg("ConnectTimeout=10")
         .arg("-o")
+        .arg("PubkeyAuthentication=no")
+        .arg("-o")
+        .arg("PreferredAuthentications=password,keyboard-interactive")
+        .arg("-o")
         .arg("NumberOfPasswordPrompts=1");
 
     if let Some(pj) = proxy_jump
