@@ -24,6 +24,7 @@ A **local-first**, pure Rust TUI for searching, connecting, and AI-assisted main
 
 ```bash
 brew tap tentacle-pro/sshship https://github.com/tentacle-pro/sshship
+brew trust tentacle-pro/sshship
 brew install sshship
 ```
 
