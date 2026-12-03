@@ -1,13 +1,18 @@
 //! Pure Rust NSH TUI root component for `sshship`.
 //!
-//! Preserves UI state across SSH TTY handoff & re-entry via `UiSnapshot`.
+//! Features:
+//! - Pure keyboard navigation (`Tab`, Vim `Ctrl+W h/l/w`, `j/k` host select, `/` search, `Enter` connect)
+//! - Clean 2-row multiline chat input (`Enter` sends, `Shift+Enter` inserts newline)
+//! - Decorated user message cards vs clean unboxed AI long-form output
+//! - In-TUI OpenAI-compatible provider settings panel (`Ctrl+P`) persisted to `~/.config/sshship/config.toml`
+//! - Context-aware dynamic footer bar
 
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nsh_base::theme;
 use nsh_core::element::input;
@@ -15,25 +20,54 @@ use nsh_core::prelude::*;
 use ssh_agent_core::ChangeProposal;
 use ssh_config_core::HostSummary;
 
+use crate::config::ProviderProfile;
 use crate::worker::{WorkerCmd, WorkerEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePane {
+    Hosts,
+    Search,
+    Chat,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEntryKind {
+    User,
+    Assistant,
+    Tool,
+    System,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEntry {
+    pub id: u64,
+    pub kind: ChatEntryKind,
+    pub text: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub hosts: Vec<HostSummary>,
     pub filter_query: String,
     pub selected_alias: Option<String>,
-    pub provider_names: Vec<String>,
+    pub providers: Vec<ProviderProfile>,
     pub provider_idx: usize,
     pub active_provider: String,
+    pub connected: bool,
     pub models: Vec<String>,
     pub active_model: String,
-    pub logs: Vec<String>,
+    pub entries: Vec<ChatEntry>,
+    pub next_entry_id: u64,
     pub proposal: Option<ChangeProposal>,
 }
 
 /// Shared bridge between the NSH UI and the `main()` terminal/SSH loop.
 pub struct AppBridge {
     pub config_display: Mutex<String>,
+    pub app_config_display: Mutex<String>,
     pub exit_requested: AtomicBool,
     pub pending_ssh_alias: Mutex<Option<String>>,
     pub cmd_tx: Mutex<Option<Sender<WorkerCmd>>>,
@@ -46,6 +80,7 @@ static BRIDGE: OnceLock<AppBridge> = OnceLock::new();
 pub fn bridge() -> &'static AppBridge {
     BRIDGE.get_or_init(|| AppBridge {
         config_display: Mutex::new("~/.ssh/config".to_string()),
+        app_config_display: Mutex::new("~/.config/sshship/config.toml".to_string()),
         exit_requested: AtomicBool::new(false),
         pending_ssh_alias: Mutex::new(None),
         cmd_tx: Mutex::new(None),
@@ -54,12 +89,14 @@ pub fn bridge() -> &'static AppBridge {
             hosts: Vec::new(),
             filter_query: String::new(),
             selected_alias: None,
-            provider_names: Vec::new(),
+            providers: Vec::new(),
             provider_idx: 0,
             active_provider: "lm-studio".to_string(),
+            connected: false,
             models: Vec::new(),
             active_model: "未连接".to_string(),
-            logs: Vec::new(),
+            entries: Vec::new(),
+            next_entry_id: 1,
             proposal: None,
         }),
     })
@@ -68,43 +105,65 @@ pub fn bridge() -> &'static AppBridge {
 pub fn init_bridge(
     config_display: String,
     app_config_display: String,
-    provider_names: Vec<String>,
+    providers: Vec<ProviderProfile>,
     provider_idx: usize,
     tx: Sender<WorkerCmd>,
     rx: Receiver<WorkerEvent>,
 ) {
     let b = bridge();
     *b.config_display.lock().unwrap() = config_display;
+    *b.app_config_display.lock().unwrap() = app_config_display.clone();
     *b.cmd_tx.lock().unwrap() = Some(tx);
     *b.evt_rx.lock().unwrap() = Some(rx);
     b.exit_requested.store(false, Ordering::SeqCst);
     *b.pending_ssh_alias.lock().unwrap() = None;
 
-    let active_provider = provider_names
+    let active_provider = providers
         .get(provider_idx)
-        .cloned()
+        .map(|p| p.name.clone())
         .unwrap_or_else(|| "lm-studio".to_string());
 
     *b.snapshot.lock().unwrap() = UiSnapshot {
         hosts: Vec::new(),
         filter_query: String::new(),
         selected_alias: None,
-        provider_names,
+        providers,
         provider_idx,
         active_provider,
+        connected: false,
         models: Vec::new(),
         active_model: "连接中...".to_string(),
-        logs: vec![
-            "欢迎使用 sshship（纯 Rust 本地优先 ~/.ssh/config 维护与直连工具）".to_string(),
-            format!("• 应用配置：{app_config_display}（支持多组本地推理后端与 API Key）"),
-            "• 左侧可搜索/点击 Host，按 Ctrl+S 直连 SSH（断开自动返回）；右侧可直接用中文维护配置。".to_string(),
+        entries: vec![
+            ChatEntry {
+                id: 1,
+                kind: ChatEntryKind::System,
+                text: format!("欢迎使用 sshship · 配置文件: {app_config_display}"),
+            },
+            ChatEntry {
+                id: 2,
+                kind: ChatEntryKind::System,
+                text: "提示：Tab 或 Ctrl+W h/l 切换左右区域 · 左侧 / 搜索、j/k 选主机、Enter 直连 · Ctrl+P 配置模型 API".to_string(),
+            },
         ],
+        next_entry_id: 3,
         proposal: None,
     };
 }
 
 pub fn push_host_log(line: String) {
-    bridge().snapshot.lock().unwrap().logs.push(line);
+    let mut s = bridge().snapshot.lock().unwrap();
+    let id = s.next_entry_id;
+    s.next_entry_id += 1;
+    let kind = if line.starts_with('⚠') || line.starts_with('❌') {
+        ChatEntryKind::Error
+    } else {
+        ChatEntryKind::System
+    };
+    s.entries.push(ChatEntry {
+        id,
+        kind,
+        text: line,
+    });
 }
 
 pub fn reset_exit_flags() {
@@ -168,31 +227,84 @@ pub fn SshshipApp() -> impl IntoElement {
     let filter_query = signal(snap.filter_query);
     let selected_alias = signal(snap.selected_alias);
 
-    let provider_names = snap.provider_names;
+    let providers = signal(snap.providers);
     let provider_idx = signal(snap.provider_idx);
     let active_provider = signal(snap.active_provider);
+    let connected = signal(snap.connected);
 
     let models = signal(snap.models);
     let active_model = signal(snap.active_model);
     let busy = signal(false);
 
-    let chat_draft = signal(String::new());
-    let logs = signal(snap.logs);
+    let entries = signal(snap.entries);
+    let next_id = signal(snap.next_entry_id);
     let proposal = signal(snap.proposal);
 
+    let active_pane = signal(ActivePane::Chat);
+    let ctrl_w_armed_at = signal(Option::<Instant>::None);
+
+    let chat_draft = signal(String::new());
+
+    // Provider settings form drafts
+    let form_name = signal(String::new());
+    let form_url = signal("http://127.0.0.1:1234/v1".to_string());
+    let form_key = signal(String::new());
+    let form_model = signal(String::new());
+
+    let search_ref = element_ref();
+    let chat_ref = element_ref();
+
     let config_label = bridge().config_display.lock().unwrap().clone();
+    let app_config_label = bridge().app_config_display.lock().unwrap().clone();
+
+    let push_entry = move |kind: ChatEntryKind, text: String| {
+        let id = next_id.get();
+        next_id.set(id + 1);
+        entries.update(|list| list.push(ChatEntry { id, kind, text }));
+    };
 
     let save_snapshot = move || {
         let mut s = bridge().snapshot.lock().unwrap();
         s.hosts = hosts.get();
         s.filter_query = filter_query.get();
         s.selected_alias = selected_alias.get();
+        s.providers = providers.get();
         s.provider_idx = provider_idx.get();
         s.active_provider = active_provider.get();
+        s.connected = connected.get();
         s.models = models.get();
         s.active_model = active_model.get();
-        s.logs = logs.get();
+        s.entries = entries.get();
+        s.next_entry_id = next_id.get();
         s.proposal = proposal.get();
+    };
+
+    let focus_hosts = move || {
+        chat_ref.blur();
+        search_ref.blur();
+        active_pane.set(ActivePane::Hosts);
+    };
+
+    let focus_search = move || {
+        chat_ref.blur();
+        active_pane.set(ActivePane::Search);
+        search_ref.focus();
+    };
+
+    let focus_chat = move || {
+        search_ref.blur();
+        active_pane.set(ActivePane::Chat);
+        chat_ref.focus();
+    };
+
+    let toggle_settings = move || {
+        if active_pane.get() == ActivePane::Settings {
+            focus_chat();
+        } else {
+            chat_ref.blur();
+            search_ref.blur();
+            active_pane.set(ActivePane::Settings);
+        }
     };
 
     // Poll background worker events smoothly without blocking UI
@@ -200,14 +312,23 @@ pub fn SshshipApp() -> impl IntoElement {
         loop {
             for ev in drain_events() {
                 match ev {
+                    WorkerEvent::ProvidersUpdated {
+                        providers: list,
+                        active_idx,
+                    } => {
+                        providers.set(list);
+                        provider_idx.set(active_idx);
+                    }
                     WorkerEvent::ProviderChanged {
                         provider_name,
                         provider_idx: pidx,
+                        connected: ok,
                         models: list,
                         active_model: am,
                     } => {
                         active_provider.set(provider_name);
                         provider_idx.set(pidx);
+                        connected.set(ok);
                         models.set(list);
                         active_model.set(am);
                     }
@@ -230,14 +351,23 @@ pub fn SshshipApp() -> impl IntoElement {
                         }
                         hosts.set(list);
                         if let Some(pw) = perm_warning {
-                            logs.update(|l| l.push(format!("⚠️ 权限提示: {pw}")));
+                            push_entry(ChatEntryKind::Error, format!("权限提示: {pw}"));
                         }
                         for line in audit_lines {
-                            logs.update(|l| l.push(line));
+                            push_entry(ChatEntryKind::Error, line);
                         }
                     }
-                    WorkerEvent::Log(line) => {
-                        logs.update(|l| l.push(line));
+                    WorkerEvent::AssistantReply(reply) => {
+                        push_entry(ChatEntryKind::Assistant, reply);
+                    }
+                    WorkerEvent::ToolLog(line) => {
+                        push_entry(ChatEntryKind::Tool, line);
+                    }
+                    WorkerEvent::SystemLog(line) => {
+                        push_entry(ChatEntryKind::System, line);
+                    }
+                    WorkerEvent::SuccessLog(line) => {
+                        push_entry(ChatEntryKind::Success, line);
                     }
                     WorkerEvent::Busy(is_busy) => {
                         busy.set(is_busy);
@@ -250,10 +380,10 @@ pub fn SshshipApp() -> impl IntoElement {
                         backup_note,
                     } => {
                         hosts.set(list);
-                        logs.update(|l| l.push(format!("✅ {backup_note}")));
+                        push_entry(ChatEntryKind::Success, backup_note);
                     }
                     WorkerEvent::Error(err) => {
-                        logs.update(|l| l.push(format!("❌ {err}")));
+                        push_entry(ChatEntryKind::Error, err);
                     }
                 }
             }
@@ -261,7 +391,25 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     });
 
-    // Actions
+    // Helper: move host selection up/down by delta
+    let move_host_selection = move |delta: isize| {
+        let q = filter_query.get();
+        let filtered: Vec<HostSummary> = hosts
+            .get()
+            .into_iter()
+            .filter(|h| fuzzy_matches(h, &q))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let cur_idx = selected_alias
+            .get()
+            .and_then(|sel| filtered.iter().position(|h| h.alias == sel))
+            .unwrap_or(0) as isize;
+        let next = (cur_idx + delta).clamp(0, (filtered.len() - 1) as isize) as usize;
+        selected_alias.set(Some(filtered[next].alias.clone()));
+    };
+
     let connect_selected = move || {
         let alias = selected_alias.get().or_else(|| {
             hosts
@@ -275,7 +423,10 @@ pub fn SshshipApp() -> impl IntoElement {
             *bridge().pending_ssh_alias.lock().unwrap() = Some(target);
             bridge().exit_requested.store(true, Ordering::SeqCst);
         } else {
-            logs.update(|l| l.push("请先在左侧选择一个具体的 Host 再直连。".to_string()));
+            push_entry(
+                ChatEntryKind::System,
+                "请先在左侧选择一个具体的 Host 再直连。".to_string(),
+            );
         }
     };
 
@@ -283,17 +434,7 @@ pub fn SshshipApp() -> impl IntoElement {
         if let Some(alias) = selected_alias.get() {
             send_cmd(WorkerCmd::InspectHost(alias));
         } else {
-            logs.update(|l| l.push("请先在左侧选择一个 Host。".to_string()));
-        }
-    };
-
-    let provider_count = provider_names.len();
-    let cycle_provider = move || {
-        if provider_count > 1 {
-            let next = (provider_idx.get() + 1) % provider_count;
-            send_cmd(WorkerCmd::SwitchProvider(next));
-        } else {
-            send_cmd(WorkerCmd::DiscoverModels);
+            push_entry(ChatEntryKind::System, "请先在左侧选择一个 Host。".to_string());
         }
     };
 
@@ -321,6 +462,52 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
+    let submit_new_provider = move || {
+        let name = form_name.get().trim().to_string();
+        let base_url = form_url.get().trim().to_string();
+        if name.is_empty() || base_url.is_empty() {
+            push_entry(
+                ChatEntryKind::Error,
+                "后端名称和 Base URL 不能为空。".to_string(),
+            );
+            return;
+        }
+        let api_key = {
+            let k = form_key.get().trim().to_string();
+            if k.is_empty() { None } else { Some(k) }
+        };
+        let default_model = {
+            let m = form_model.get().trim().to_string();
+            if m.is_empty() { None } else { Some(m) }
+        };
+
+        let mut list = providers.get();
+        let profile = ProviderProfile {
+            name: name.clone(),
+            base_url,
+            api_key,
+            api_key_env: None,
+            default_model,
+        };
+        let target_idx = if let Some(pos) = list.iter().position(|p| p.name == name) {
+            list[pos] = profile;
+            pos
+        } else {
+            list.push(profile);
+            list.len() - 1
+        };
+
+        form_name.set(String::new());
+        form_key.set(String::new());
+        form_model.set(String::new());
+        send_cmd(WorkerCmd::SaveProviders {
+            providers: list,
+            active_idx: target_idx,
+        });
+        focus_chat();
+    };
+
+    // Global & Pane-aware keyboard shortcuts
     on_key("ctrl+q", move |_| {
         bridge().exit_requested.store(true, Ordering::SeqCst);
     });
@@ -328,6 +515,85 @@ pub fn SshshipApp() -> impl IntoElement {
     on_key("ctrl+y", move |_| confirm_proposal());
     on_key("ctrl+n", move |_| reject_proposal());
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
+    on_key("ctrl+p", move |_| toggle_settings());
+
+    // Tab switches between Hosts list and Chat input
+    on_key("tab", move |_| match active_pane.get() {
+        ActivePane::Chat => focus_hosts(),
+        ActivePane::Hosts | ActivePane::Search => focus_chat(),
+        ActivePane::Settings => {}
+    });
+
+    // Vim Ctrl+W prefix for window navigation (Ctrl+W h / l / w)
+    on_key("ctrl+w", move |_| {
+        ctrl_w_armed_at.set(Some(Instant::now()));
+    });
+
+    let is_ctrl_w_armed = move || {
+        ctrl_w_armed_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    };
+
+    on_key("h", move |_| {
+        if is_ctrl_w_armed() {
+            ctrl_w_armed_at.set(None);
+            focus_hosts();
+        }
+    });
+    on_key("l", move |_| {
+        if is_ctrl_w_armed() {
+            ctrl_w_armed_at.set(None);
+            focus_chat();
+        }
+    });
+    on_key("w", move |_| {
+        if is_ctrl_w_armed() {
+            ctrl_w_armed_at.set(None);
+            if active_pane.get() == ActivePane::Hosts {
+                focus_chat();
+            } else {
+                focus_hosts();
+            }
+        }
+    });
+
+    // Hosts-pane Vim navigation: j / k / ArrowDown / ArrowUp / / / Enter
+    on_key("j", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            move_host_selection(1);
+        }
+    });
+    on_key("k", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            move_host_selection(-1);
+        }
+    });
+    on_key("down", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            move_host_selection(1);
+        }
+    });
+    on_key("up", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            move_host_selection(-1);
+        }
+    });
+    on_key("/", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            focus_search();
+        }
+    });
+    on_key("enter", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            connect_selected();
+        }
+    });
+    on_key("escape", move |_| match active_pane.get() {
+        ActivePane::Search | ActivePane::Settings => focus_hosts(),
+        ActivePane::Chat => focus_hosts(),
+        ActivePane::Hosts => {}
+    });
 
     view()
         .flex_1()
@@ -335,30 +601,47 @@ pub fn SshshipApp() -> impl IntoElement {
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .child(
-            // Header bar
+            // Clean minimal Header Bar
             view()
                 .flex_row()
                 .justify_between()
+                .items_center()
                 .px_2()
                 .py_1()
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(text(format!("sshship · {config_label}")))
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(text("⚓ sshship"))
+                        .child(
+                            text(config_label)
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
                 .child(
                     view()
                         .flex_row()
                         .gap_1()
-                        .child(text(move || {
-                            let state = if busy.get() { "思考中..." } else { "就绪" };
-                            format!("[{}] {} ({state})", active_provider.get(), active_model.get())
-                        }))
+                        .items_center()
                         .child(
-                            view()
-                                .px_1()
-                                .bg(move || theme().secondary)
-                                .text_color(move || theme().secondary_foreground)
-                                .on_press(cycle_provider)
-                                .child(text("[切换后端]")),
+                            text(move || {
+                                let dot = if connected.get() { "●" } else { "○" };
+                                let state = if busy.get() { " · 思考中" } else { "" };
+                                format!(
+                                    "{dot} [{}] {}{state}",
+                                    active_provider.get(),
+                                    active_model.get()
+                                )
+                            })
+                            .text_color(move || {
+                                if connected.get() {
+                                    theme().primary
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
                         )
                         .child(
                             view()
@@ -366,31 +649,114 @@ pub fn SshshipApp() -> impl IntoElement {
                                 .bg(move || theme().secondary)
                                 .text_color(move || theme().secondary_foreground)
                                 .on_press(cycle_model)
-                                .child(text("[切换模型]")),
+                                .child(text("[模型]")),
+                        )
+                        .child(
+                            view()
+                                .px_1()
+                                .bg(move || {
+                                    if active_pane.get() == ActivePane::Settings {
+                                        theme().primary
+                                    } else {
+                                        theme().secondary
+                                    }
+                                })
+                                .text_color(move || {
+                                    if active_pane.get() == ActivePane::Settings {
+                                        theme().primary_foreground
+                                    } else {
+                                        theme().secondary_foreground
+                                    }
+                                })
+                                .on_press(toggle_settings)
+                                .child(text("[⚙ API配置]")),
                         ),
                 ),
         )
         .child(
-            // Main split pane
+            // Main Body: Left Hosts Sidebar + Right Chat/Settings Pane
             view()
                 .flex_1()
                 .flex_row()
                 .child(
-                    // Left pane: Search + Host list + Quick actions
+                    // Left pane: 34 columns (272px)
                     view()
-                        .w(px(34.0))
+                        .w(px(272.0))
                         .flex_col()
                         .border_r_1()
-                        .border_color(move || theme().border)
+                        .border_color(move || {
+                            if matches!(active_pane.get(), ActivePane::Hosts | ActivePane::Search) {
+                                theme().primary
+                            } else {
+                                theme().border
+                            }
+                        })
                         .p_1()
                         .gap_1()
                         .child(
-                            input()
-                                .value(move || filter_query.get())
-                                .placeholder("过滤 Host 别名/IP...")
-                                .on_change(move |s: &str| filter_query.set(s.to_owned())),
+                            // Pane title + / search box
+                            view()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    text(move || {
+                                        let count = hosts.get().len();
+                                        let mark = if matches!(
+                                            active_pane.get(),
+                                            ActivePane::Hosts | ActivePane::Search
+                                        ) {
+                                            "▸ "
+                                        } else {
+                                            "  "
+                                        };
+                                        format!("{mark}HOSTS ({count})")
+                                    })
+                                    .text_color(move || {
+                                        if matches!(
+                                            active_pane.get(),
+                                            ActivePane::Hosts | ActivePane::Search
+                                        ) {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .px_1()
+                                        .border_1()
+                                        .border_color(move || {
+                                            if active_pane.get() == ActivePane::Search {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .child(
+                                            text("/ ")
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(
+                                            input()
+                                                .element_ref(&search_ref)
+                                                .flex_1()
+                                                .value(move || filter_query.get())
+                                                .placeholder("搜索主机别名 / IP...")
+                                                .submit_behavior(SubmitBehavior::BlurAndSubmit)
+                                                .on_change(move |s: &str| {
+                                                    filter_query.set(s.to_owned());
+                                                })
+                                                .on_submit(move |_: &str| {
+                                                    focus_hosts();
+                                                }),
+                                        ),
+                                ),
                         )
                         .child(
+                            // Scrollable Host list
                             scroll().flex_1().child(
                                 view().flex_col().gap_1().child(each(
                                     move || {
@@ -403,15 +769,16 @@ pub fn SshshipApp() -> impl IntoElement {
                                     },
                                     |h| format!("{}:{}", h.alias, h.line_number),
                                     move |item, _| {
-                                        let alias_for_click = item.get().alias.clone();
-                                        let alias_for_bg = item.get().alias.clone();
-                                        let alias_for_fg = item.get().alias.clone();
+                                        let alias_click = item.get().alias.clone();
+                                        let alias_bg = item.get().alias.clone();
+                                        let alias_fg = item.get().alias.clone();
+                                        let alias_sub = item.get().alias.clone();
                                         view()
                                             .flex_col()
                                             .px_1()
                                             .bg(move || {
                                                 if selected_alias.get().as_deref()
-                                                    == Some(alias_for_bg.as_str())
+                                                    == Some(alias_bg.as_str())
                                                 {
                                                     theme().primary
                                                 } else {
@@ -420,7 +787,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                             })
                                             .text_color(move || {
                                                 if selected_alias.get().as_deref()
-                                                    == Some(alias_for_fg.as_str())
+                                                    == Some(alias_fg.as_str())
                                                 {
                                                     theme().primary_foreground
                                                 } else {
@@ -428,7 +795,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 }
                                             })
                                             .on_press(move || {
-                                                selected_alias.set(Some(alias_for_click.clone()));
+                                                selected_alias.set(Some(alias_click.clone()));
+                                                focus_hosts();
                                             })
                                             .child(text(move || {
                                                 let h = item.get();
@@ -438,12 +806,24 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     h.alias
                                                 }
                                             }))
-                                            .child(text(move || format_host_subtitle(&item.get())))
+                                            .child(
+                                                text(move || format_host_subtitle(&item.get()))
+                                                    .text_color(move || {
+                                                        if selected_alias.get().as_deref()
+                                                            == Some(alias_sub.as_str())
+                                                        {
+                                                            theme().primary_foreground
+                                                        } else {
+                                                            theme().muted_foreground
+                                                        }
+                                                    }),
+                                            )
                                     },
                                 )),
                             ),
                         )
                         .child(
+                            // Quick action buttons
                             view()
                                 .border_t_1()
                                 .border_color(move || theme().border)
@@ -456,7 +836,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .bg(move || theme().primary)
                                         .text_color(move || theme().primary_foreground)
                                         .on_press(connect_selected)
-                                        .child(text("[直连 SSH (Ctrl+S)]")),
+                                        .child(text("[直连 SSH (Enter/Ctrl+S)]")),
                                 )
                                 .child(
                                     view()
@@ -484,60 +864,28 @@ pub fn SshshipApp() -> impl IntoElement {
                         ),
                 )
                 .child(
-                    // Right pane: Chat log + Proposal Diff Approval + Input
+                    // Right pane: either Provider Settings Panel or Chat + Diff + Multiline Input
                     view()
                         .flex_1()
                         .flex_col()
                         .p_1()
                         .gap_1()
-                        .child(
-                            scroll().flex_1().child(
-                                view().flex_col().gap_1().child(each(
-                                    move || {
-                                        logs.get()
-                                            .into_iter()
-                                            .enumerate()
-                                            .collect::<Vec<_>>()
-                                    },
-                                    |(i, _)| *i,
-                                    move |item, _| text(move || item.get().1),
-                                )),
-                            ),
-                        )
                         .child(when(
-                            move || proposal.get().is_some(),
+                            move || active_pane.get() == ActivePane::Settings,
                             move || {
-                                let p = proposal.get().unwrap();
-                                let badge = if p.validation_ok {
-                                    format!("✅ {}", p.validation_message)
-                                } else {
-                                    format!("❌ {}", p.validation_message)
-                                };
-                                let diff_text = if p.unified_diff.trim().is_empty() {
-                                    "(无文本差异)".to_string()
-                                } else {
-                                    p.unified_diff.clone()
-                                };
+                                let cfg_path_str = app_config_label.clone();
                                 view()
+                                    .flex_1()
                                     .flex_col()
-                                    .border_t_1()
-                                    .border_color(move || theme().border)
-                                    .pt_1()
                                     .gap_1()
-                                    .child(text(format!("待确认变更提案：{}", p.summary)))
-                                    .child(text(badge))
-                                    .child(scroll().h(px(10.0)).child(text(diff_text)))
+                                    .p_1()
                                     .child(
                                         view()
                                             .flex_row()
-                                            .gap_2()
+                                            .justify_between()
                                             .child(
-                                                view()
-                                                    .px_1()
-                                                    .bg(move || theme().primary)
-                                                    .text_color(move || theme().primary_foreground)
-                                                    .on_press(confirm_proposal)
-                                                    .child(text("[确认写入 Ctrl+Y]")),
+                                                text("⚙ OpenAI 兼容模型后端配置")
+                                                    .text_color(move || theme().primary),
                                             )
                                             .child(
                                                 view()
@@ -546,38 +894,470 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     .text_color(move || {
                                                         theme().secondary_foreground
                                                     })
-                                                    .on_press(reject_proposal)
-                                                    .child(text("[拒绝 Ctrl+N]")),
+                                                    .on_press(focus_chat)
+                                                    .child(text("[返回对话 Esc]")),
+                                            ),
+                                    )
+                                    .child(
+                                        text(format!("配置文件位置（0600 权限）：{cfg_path_str}"))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(
+                                        scroll().flex_1().child(
+                                            view().flex_col().gap_1().child(each(
+                                                move || {
+                                                    providers
+                                                        .get()
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .collect::<Vec<_>>()
+                                                },
+                                                |(i, p)| format!("{i}:{}", p.name),
+                                                move |item, _| {
+                                                    let idx = item.get().0;
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .px_1()
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if provider_idx.get() == idx {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().border
+                                                            }
+                                                        })
+                                                        .child(text(move || {
+                                                            let (i, p) = item.get();
+                                                            let cur = if provider_idx.get() == i {
+                                                                "● "
+                                                            } else {
+                                                                "  "
+                                                            };
+                                                            let key_tag =
+                                                                if p.resolved_api_key().is_some() {
+                                                                    " [Key✓]"
+                                                                } else {
+                                                                    ""
+                                                                };
+                                                            format!(
+                                                                "{cur}{} · {}{key_tag}",
+                                                                p.name, p.base_url
+                                                            )
+                                                        }))
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .gap_1()
+                                                                .child(
+                                                                    view()
+                                                                        .px_1()
+                                                                        .bg(move || theme().primary)
+                                                                        .text_color(move || {
+                                                                            theme()
+                                                                                .primary_foreground
+                                                                        })
+                                                                        .on_press(move || {
+                                                                            send_cmd(
+                                                                                WorkerCmd::SwitchProvider(
+                                                                                    idx,
+                                                                                ),
+                                                                            );
+                                                                        })
+                                                                        .child(text("[启用]")),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .px_1()
+                                                                        .bg(move || {
+                                                                            theme().secondary
+                                                                        })
+                                                                        .text_color(move || {
+                                                                            theme()
+                                                                                .secondary_foreground
+                                                                        })
+                                                                        .on_press(move || {
+                                                                            let mut list =
+                                                                                providers.get();
+                                                                            if list.len() > 1
+                                                                                && idx < list.len()
+                                                                            {
+                                                                                list.remove(idx);
+                                                                                send_cmd(
+                                                                                    WorkerCmd::SaveProviders {
+                                                                                        providers: list,
+                                                                                        active_idx: 0,
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
+                                                                        .child(text("[删除]")),
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                        ),
+                                    )
+                                    .child(
+                                        // Add/Update Provider Form
+                                        view()
+                                            .flex_col()
+                                            .gap_1()
+                                            .border_t_1()
+                                            .border_color(move || theme().border)
+                                            .pt_1()
+                                            .child(
+                                                text("新增 / 覆盖后端（同名覆盖）：")
+                                                    .text_color(move || theme().primary),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .child(text("名称: "))
+                                                    .child(
+                                                        input()
+                                                            .flex_1()
+                                                            .value(move || form_name.get())
+                                                            .placeholder(
+                                                                "如 lm-studio / llama-cpp / omlx",
+                                                            )
+                                                            .on_change(move |s: &str| {
+                                                                form_name.set(s.to_owned())
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .child(text("URL : "))
+                                                    .child(
+                                                        input()
+                                                            .flex_1()
+                                                            .value(move || form_url.get())
+                                                            .placeholder(
+                                                                "http://127.0.0.1:1234/v1",
+                                                            )
+                                                            .on_change(move |s: &str| {
+                                                                form_url.set(s.to_owned())
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .child(text("Key : "))
+                                                    .child(
+                                                        input()
+                                                            .flex_1()
+                                                            .value(move || form_key.get())
+                                                            .placeholder("API Key（可选，留空不鉴权）")
+                                                            .on_change(move |s: &str| {
+                                                                form_key.set(s.to_owned())
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .child(text("模型: "))
+                                                    .child(
+                                                        input()
+                                                            .flex_1()
+                                                            .value(move || form_model.get())
+                                                            .placeholder("默认模型 ID（可选，自动发现）")
+                                                            .on_change(move |s: &str| {
+                                                                form_model.set(s.to_owned())
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .gap_2()
+                                                    .child(
+                                                        view()
+                                                            .px_2()
+                                                            .bg(move || theme().primary)
+                                                            .text_color(move || {
+                                                                theme().primary_foreground
+                                                            })
+                                                            .on_press(submit_new_provider)
+                                                            .child(text("[保存并连接]")),
+                                                    ),
                                             ),
                                     )
                             },
                         ))
-                        .child(
-                            view()
-                                .border_t_1()
-                                .border_color(move || theme().border)
-                                .pt_1()
-                                .flex_col()
-                                .gap_1()
-                                .child(text("AI 对话维护（Enter 发送 | Ctrl+Q 退出）："))
-                                .child(
-                                    input()
-                                        .auto_focus(true)
-                                        .value(move || chat_draft.get())
-                                        .placeholder(
-                                            "例如：新增 prod-db，IP 10.0.1.25，用户 deploy，跳板 bastion-hk...",
-                                        )
-                                        .on_change(move |s: &str| chat_draft.set(s.to_owned()))
-                                        .on_submit(move |s: &str| {
-                                            let trimmed = s.trim().to_string();
-                                            if !trimmed.is_empty() && !busy.get() {
-                                                logs.update(|l| l.push(format!("你: {trimmed}")));
-                                                chat_draft.set(String::new());
-                                                send_cmd(WorkerCmd::SendMessage(trimmed));
-                                            }
-                                        }),
-                                ),
-                        ),
+                        .child(when(
+                            move || active_pane.get() != ActivePane::Settings,
+                            move || {
+                                view()
+                                    .flex_1()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        // Chat history with semantic styling
+                                        scroll().flex_1().child(
+                                            view().flex_col().gap_1().child(each(
+                                                move || entries.get(),
+                                                |e| e.id,
+                                                move |item, _| {
+                                                    let entry = item.get();
+                                                    match entry.kind {
+                                                        ChatEntryKind::User => view()
+                                                            .flex_row()
+                                                            .bg(move || theme().secondary)
+                                                            .px_1()
+                                                            .child(
+                                                                text("▎ ")
+                                                                    .text_color(move || {
+                                                                        theme().primary
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                view()
+                                                                    .flex_1()
+                                                                    .flex_col()
+                                                                    .child(
+                                                                        text("你")
+                                                                            .text_color(move || {
+                                                                                theme().primary
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        text(entry.text.clone())
+                                                                            .text_color(move || {
+                                                                                theme().secondary_foreground
+                                                                            }),
+                                                                    ),
+                                                            ),
+                                                        ChatEntryKind::Assistant => view()
+                                                            .px_1()
+                                                            .py_1()
+                                                            .child(text(entry.text.clone())),
+                                                        ChatEntryKind::Tool
+                                                        | ChatEntryKind::System => view()
+                                                            .px_1()
+                                                            .child(
+                                                                text(entry.text.clone())
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                            ),
+                                                        ChatEntryKind::Success => view()
+                                                            .px_1()
+                                                            .child(
+                                                                text(format!("✓ {}", entry.text))
+                                                                    .text_color(move || {
+                                                                        theme().primary
+                                                                    }),
+                                                            ),
+                                                        ChatEntryKind::Error => view()
+                                                            .px_1()
+                                                            .child(
+                                                                text(format!("✕ {}", entry.text))
+                                                                    .text_color(move || {
+                                                                        theme().destructive
+                                                                    }),
+                                                            ),
+                                                    }
+                                                },
+                                            )),
+                                        ),
+                                    )
+                                    .child(when(
+                                        move || proposal.get().is_some(),
+                                        move || {
+                                            let p = proposal.get().unwrap();
+                                            let badge = if p.validation_ok {
+                                                format!("✓ {}", p.validation_message)
+                                            } else {
+                                                format!("✕ {}", p.validation_message)
+                                            };
+                                            let ok = p.validation_ok;
+                                            let diff_lines: Vec<(usize, String)> =
+                                                if p.unified_diff.trim().is_empty() {
+                                                    vec![(0, "(无文本差异)".to_string())]
+                                                } else {
+                                                    p.unified_diff
+                                                        .lines()
+                                                        .enumerate()
+                                                        .map(|(i, l)| (i, l.to_string()))
+                                                        .collect()
+                                                };
+                                            view()
+                                                .flex_col()
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if ok {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().destructive
+                                                    }
+                                                })
+                                                .p_1()
+                                                .gap_1()
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .child(text(format!(
+                                                            "待确认提案 · {}",
+                                                            p.summary
+                                                        )))
+                                                        .child(
+                                                            text(badge).text_color(move || {
+                                                                if ok {
+                                                                    theme().primary
+                                                                } else {
+                                                                    theme().destructive
+                                                                }
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    scroll().h(px(128.0)).child(
+                                                        view().flex_col().children(
+                                                            diff_lines.into_iter().map(
+                                                                |(_, line)| {
+                                                                    let is_add =
+                                                                        line.starts_with('+')
+                                                                            && !line
+                                                                                .starts_with("+++");
+                                                                    let is_del =
+                                                                        line.starts_with('-')
+                                                                            && !line
+                                                                                .starts_with("---");
+                                                                    let is_hdr =
+                                                                        line.starts_with("@@");
+                                                                    text(line).text_color(move || {
+                                                                        if is_add {
+                                                                            theme().primary
+                                                                        } else if is_del {
+                                                                            theme().destructive
+                                                                        } else if is_hdr {
+                                                                            theme().muted_foreground
+                                                                        } else {
+                                                                            theme().foreground
+                                                                        }
+                                                                    })
+                                                                },
+                                                            ),
+                                                        ),
+                                                    ),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .gap_2()
+                                                        .child(
+                                                            view()
+                                                                .px_2()
+                                                                .bg(move || theme().primary)
+                                                                .text_color(move || {
+                                                                    theme().primary_foreground
+                                                                })
+                                                                .on_press(confirm_proposal)
+                                                                .child(text("[确认写入 Ctrl+Y]")),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .px_2()
+                                                                .bg(move || theme().secondary)
+                                                                .text_color(move || {
+                                                                    theme().secondary_foreground
+                                                                })
+                                                                .on_press(reject_proposal)
+                                                                .child(text("[拒绝 Ctrl+N]")),
+                                                        ),
+                                                )
+                                        },
+                                    ))
+                                    .child(
+                                        // Clean 2-row multiline chat input box
+                                        view()
+                                            .flex_row()
+                                            .border_1()
+                                            .border_color(move || {
+                                                if active_pane.get() == ActivePane::Chat {
+                                                    theme().primary
+                                                } else {
+                                                    theme().border
+                                                }
+                                            })
+                                            .px_1()
+                                            .child(
+                                                text("❯ ")
+                                                    .text_color(move || {
+                                                        if active_pane.get() == ActivePane::Chat {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().muted_foreground
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                input()
+                                                    .element_ref(&chat_ref)
+                                                    .flex_1()
+                                                    .h(px(32.0))
+                                                    .multiline(true)
+                                                    .submit_behavior(SubmitBehavior::Submit)
+                                                    .auto_focus(true)
+                                                    .value(move || chat_draft.get())
+                                                    .placeholder(
+                                                        "输入自然语言维护配置（Enter 发送 · Shift+Enter 换行）",
+                                                    )
+                                                    .on_change(move |s: &str| {
+                                                        active_pane.set(ActivePane::Chat);
+                                                        chat_draft.set(s.to_owned());
+                                                    })
+                                                    .on_submit(move |s: &str| {
+                                                        let trimmed = s.trim().to_string();
+                                                        if !trimmed.is_empty() && !busy.get() {
+                                                            push_entry(
+                                                                ChatEntryKind::User,
+                                                                trimmed.clone(),
+                                                            );
+                                                            chat_draft.set(String::new());
+                                                            send_cmd(WorkerCmd::SendMessage(
+                                                                trimmed,
+                                                            ));
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                            },
+                        )),
+                ),
+        )
+        .child(
+            // Dynamic context-aware Footer Bar
+            view()
+                .flex_row()
+                .justify_between()
+                .px_2()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    text(move || match active_pane.get() {
+                        ActivePane::Hosts => {
+                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · Tab 切对话 · Ctrl+P API配置 · Ctrl+Q 退出"
+                        }
+                        ActivePane::Search => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
+                        ActivePane::Chat => {
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Tab/Ctrl+W h 切主机 · Ctrl+Y/N 审批 · Ctrl+P API配置"
+                        }
+                        ActivePane::Settings => {
+                            "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回对话"
+                        }
+                    })
+                    .text_color(move || theme().muted_foreground),
                 ),
         )
 }

@@ -13,8 +13,9 @@ use std::time::Duration;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton as CtMouseButton,
-        MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseButton as CtMouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -38,10 +39,16 @@ fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    // Enable Kitty keyboard protocol on Ghostty / modern terminals so Shift+Enter is unambiguous
+    let _ = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     Terminal::new(CrosstermBackend::new(stdout))
 }
 
 fn leave_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -165,12 +172,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let provider_names: Vec<String> = opts.providers.iter().map(|p| p.name.clone()).collect();
     let worker = spawn_worker(opts.clone());
     init_bridge(
         opts.config_path.display().to_string(),
         opts.app_config_path.display().to_string(),
-        provider_names,
+        opts.providers.clone(),
         opts.active_provider_idx,
         worker.tx,
         worker.rx,

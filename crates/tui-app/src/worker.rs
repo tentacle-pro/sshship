@@ -1,4 +1,4 @@
-//! Background Tokio worker hosting `AgentSession` and config I/O so the TUI never blocks.
+//! Background Tokio worker hosting `AgentSession`, provider persistence, and config I/O.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,11 +12,15 @@ use ssh_config_core::{
 };
 
 use crate::cli::CliOptions;
-use crate::config::ProviderProfile;
+use crate::config::{AppConfig, ProviderProfile, save_config};
 
 #[derive(Debug)]
 pub enum WorkerCmd {
     SwitchProvider(usize),
+    SaveProviders {
+        providers: Vec<ProviderProfile>,
+        active_idx: usize,
+    },
     DiscoverModels,
     SelectModel(String),
     SendMessage(String),
@@ -29,9 +33,14 @@ pub enum WorkerCmd {
 
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
+    ProvidersUpdated {
+        providers: Vec<ProviderProfile>,
+        active_idx: usize,
+    },
     ProviderChanged {
         provider_name: String,
         provider_idx: usize,
+        connected: bool,
         models: Vec<String>,
         active_model: String,
     },
@@ -44,7 +53,10 @@ pub enum WorkerEvent {
         audit_lines: Vec<String>,
         perm_warning: Option<String>,
     },
-    Log(String),
+    AssistantReply(String),
+    ToolLog(String),
+    SystemLog(String),
+    SuccessLog(String),
     Busy(bool),
     ProposalChanged(Option<ChangeProposal>),
     ProposalWritten {
@@ -97,26 +109,20 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
     let initial_content = read_config_or_empty(&opts.config_path);
     emit_config_snapshot(&opts.config_path, &initial_content, &evt_tx);
 
+    let mut providers = opts.providers.clone();
     let mut active_idx = opts.active_provider_idx;
-    let initial_provider = &opts.providers[active_idx];
-    let client = match build_client_for_provider(initial_provider) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = evt_tx.send(WorkerEvent::Error(format!(
-                "后端 `{}` 初始化失败: {e}",
-                initial_provider.name
-            )));
-            return;
-        }
-    };
 
-    let mut session = AgentSession::new(client, opts.config_path.clone(), initial_content);
+    let initial_client = build_client_for_provider(&providers[active_idx]).unwrap_or_else(|_| {
+        OpenAiClient::new(LlmConfig::default()).expect("default localhost client is valid")
+    });
+
+    let mut session = AgentSession::new(initial_client, opts.config_path.clone(), initial_content);
     let mut discovered_models: Vec<String> = Vec::new();
 
     discover_and_select(
         &mut session,
         &mut discovered_models,
-        &opts.providers[active_idx],
+        &providers[active_idx],
         active_idx,
         &evt_tx,
     )
@@ -125,31 +131,58 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCmd::SwitchProvider(new_idx) => {
-                if let Some(profile) = opts.providers.get(new_idx) {
-                    match build_client_for_provider(profile) {
-                        Ok(new_client) => {
-                            active_idx = new_idx;
-                            *session.client_mut() = new_client;
-                            discovered_models.clear();
-                            let _ = evt_tx.send(WorkerEvent::Log(format!(
-                                "正在切换至后端 `{}` ({}) ...",
-                                profile.name, profile.base_url
-                            )));
-                            discover_and_select(
-                                &mut session,
-                                &mut discovered_models,
-                                profile,
-                                active_idx,
-                                &evt_tx,
-                            )
-                            .await;
-                        }
-                        Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::Error(format!(
-                                "切换后端 `{}` 失败: {e}",
-                                profile.name
-                            )));
-                        }
+                if let Some(profile) = providers.get(new_idx).cloned() {
+                    switch_to_provider(
+                        &mut session,
+                        &mut discovered_models,
+                        &profile,
+                        new_idx,
+                        &mut active_idx,
+                        &evt_tx,
+                    )
+                    .await;
+                }
+            }
+            WorkerCmd::SaveProviders {
+                providers: next_providers,
+                active_idx: next_idx,
+            } => {
+                if next_providers.is_empty() {
+                    let _ = evt_tx.send(WorkerEvent::Error("至少需要保留一个后端配置。".to_string()));
+                    continue;
+                }
+                let safe_idx = next_idx.min(next_providers.len() - 1);
+                let default_provider = next_providers[safe_idx].name.clone();
+                let new_cfg = AppConfig {
+                    default_provider,
+                    ssh_config_path: Some(opts.config_path.display().to_string()),
+                    exit_on_disconnect: opts.exit_on_disconnect,
+                    providers: next_providers.clone(),
+                };
+                match save_config(&opts.app_config_path, &new_cfg) {
+                    Ok(()) => {
+                        providers = next_providers;
+                        let _ = evt_tx.send(WorkerEvent::ProvidersUpdated {
+                            providers: providers.clone(),
+                            active_idx: safe_idx,
+                        });
+                        let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                            "已保存后端配置至 {}",
+                            opts.app_config_path.display()
+                        )));
+                        let profile = providers[safe_idx].clone();
+                        switch_to_provider(
+                            &mut session,
+                            &mut discovered_models,
+                            &profile,
+                            safe_idx,
+                            &mut active_idx,
+                            &evt_tx,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::Error(e));
                     }
                 }
             }
@@ -157,7 +190,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 discover_and_select(
                     &mut session,
                     &mut discovered_models,
-                    &opts.providers[active_idx],
+                    &providers[active_idx],
                     active_idx,
                     &evt_tx,
                 )
@@ -169,13 +202,13 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     models: discovered_models.clone(),
                     active: model.clone(),
                 });
-                let _ = evt_tx.send(WorkerEvent::Log(format!("已切换模型: {model}")));
+                let _ = evt_tx.send(WorkerEvent::SystemLog(format!("已切换模型: {model}")));
             }
             WorkerCmd::ReloadConfig => {
                 let content = read_config_or_empty(&opts.config_path);
                 session.sync_config_content(content.clone());
                 emit_config_snapshot(&opts.config_path, &content, &evt_tx);
-                let _ = evt_tx.send(WorkerEvent::Log("已重新加载配置文件。".to_string()));
+                let _ = evt_tx.send(WorkerEvent::SystemLog("已重新加载配置文件。".to_string()));
             }
             WorkerCmd::InspectHost(alias) => {
                 match inspect_effective_config(&opts.config_path, &alias) {
@@ -189,7 +222,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                             eff.all("identityfile").join(", "),
                             eff.first("identitiesonly").unwrap_or("no"),
                         );
-                        let _ = evt_tx.send(WorkerEvent::Log(msg));
+                        let _ = evt_tx.send(WorkerEvent::SystemLog(msg));
                     }
                     Err(e) => {
                         let _ =
@@ -200,8 +233,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
             WorkerCmd::SendMessage(text) => {
                 if session.client_mut().config().model.is_empty() {
                     let _ = evt_tx.send(WorkerEvent::Error(
-                        "尚未连接本地模型：请检查 ~/.config/sshship/config.toml 并确保服务已启动。"
-                            .to_string(),
+                        "尚未连接本地模型：按 Ctrl+P 打开后端配置填入 Base URL / API Key。".to_string(),
                     ));
                     continue;
                 }
@@ -209,19 +241,19 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 let res = session
                     .send_user_message(text, |ev| match ev {
                         AgentEvent::ToolCall { name, arguments } => {
-                            let short_args = if arguments.len() > 80 {
-                                format!("{}...", &arguments[..80])
+                            let short_args = if arguments.len() > 72 {
+                                format!("{}...", &arguments[..72])
                             } else {
                                 arguments
                             };
-                            let _ = evt_tx.send(WorkerEvent::Log(format!(
-                                "🔧 调用工具 `{name}` {short_args}"
+                            let _ = evt_tx.send(WorkerEvent::ToolLog(format!(
+                                "⚙ {name} {short_args}"
                             )));
                         }
                         AgentEvent::ToolResult { name, ok } => {
                             if !ok {
-                                let _ = evt_tx.send(WorkerEvent::Log(format!(
-                                    "⚠️ 工具 `{name}` 返回校验提示，模型正在处理..."
+                                let _ = evt_tx.send(WorkerEvent::ToolLog(format!(
+                                    "⚠ {name} 返回校验提示，模型正在修正..."
                                 )));
                             }
                         }
@@ -230,7 +262,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                         }
                         AgentEvent::AssistantMessage(reply) => {
                             if !reply.trim().is_empty() {
-                                let _ = evt_tx.send(WorkerEvent::Log(format!("AI: {reply}")));
+                                let _ = evt_tx.send(WorkerEvent::AssistantReply(reply));
                             }
                         }
                     })
@@ -258,8 +290,9 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
             WorkerCmd::RejectProposal => {
                 session.reject_proposal();
                 let _ = evt_tx.send(WorkerEvent::ProposalChanged(None));
-                let _ =
-                    evt_tx.send(WorkerEvent::Log("已拒绝变更提案，未修改磁盘文件。".to_string()));
+                let _ = evt_tx.send(WorkerEvent::SystemLog(
+                    "已拒绝变更提案，未修改磁盘文件。".to_string(),
+                ));
             }
             WorkerCmd::RollbackLatest => match list_backups(&opts.backup_dir) {
                 Ok(backups) if !backups.is_empty() => {
@@ -269,8 +302,8 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                             let content = read_config_or_empty(&opts.config_path);
                             session.sync_config_content(content.clone());
                             emit_config_snapshot(&opts.config_path, &content, &evt_tx);
-                            let _ = evt_tx.send(WorkerEvent::Log(format!(
-                                "✅ 已回滚至备份：{}",
+                            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                                "已回滚至备份：{}",
                                 latest.display()
                             )));
                         }
@@ -280,12 +313,40 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     }
                 }
                 Ok(_) => {
-                    let _ = evt_tx.send(WorkerEvent::Log("暂无可回滚的备份快照。".to_string()));
+                    let _ = evt_tx.send(WorkerEvent::SystemLog("暂无可回滚的备份快照。".to_string()));
                 }
                 Err(e) => {
                     let _ = evt_tx.send(WorkerEvent::Error(format!("读取备份目录失败: {e}")));
                 }
             },
+        }
+    }
+}
+
+async fn switch_to_provider(
+    session: &mut AgentSession,
+    discovered_models: &mut Vec<String>,
+    profile: &ProviderProfile,
+    new_idx: usize,
+    active_idx: &mut usize,
+    evt_tx: &Sender<WorkerEvent>,
+) {
+    match build_client_for_provider(profile) {
+        Ok(new_client) => {
+            *active_idx = new_idx;
+            *session.client_mut() = new_client;
+            discovered_models.clear();
+            let _ = evt_tx.send(WorkerEvent::SystemLog(format!(
+                "正在连接 [{}] ({}) ...",
+                profile.name, profile.base_url
+            )));
+            discover_and_select(session, discovered_models, profile, new_idx, evt_tx).await;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error(format!(
+                "后端 [{}] 配置无效: {e}",
+                profile.name
+            )));
         }
     }
 }
@@ -309,23 +370,25 @@ async fn discover_and_select(
             let _ = evt_tx.send(WorkerEvent::ProviderChanged {
                 provider_name: profile.name.clone(),
                 provider_idx,
+                connected: true,
                 models,
                 active_model: chosen.clone(),
             });
-            let _ = evt_tx.send(WorkerEvent::Log(format!(
-                "✅ 已连接 [{}] ({})，当前模型: {chosen}",
-                profile.name, profile.base_url
+            let _ = evt_tx.send(WorkerEvent::SuccessLog(format!(
+                "已连接 [{}] · 模型: {chosen}",
+                profile.name
             )));
         }
         Ok(_) => {
             let _ = evt_tx.send(WorkerEvent::ProviderChanged {
                 provider_name: profile.name.clone(),
                 provider_idx,
+                connected: false,
                 models: Vec::new(),
                 active_model: "无对话模型".to_string(),
             });
             let _ = evt_tx.send(WorkerEvent::Error(format!(
-                "后端 [{}] 已连接，但未发现可用的对话模型。",
+                "后端 [{}] 已连接，但未发现可用对话模型。",
                 profile.name
             )));
         }
@@ -333,11 +396,12 @@ async fn discover_and_select(
             let _ = evt_tx.send(WorkerEvent::ProviderChanged {
                 provider_name: profile.name.clone(),
                 provider_idx,
+                connected: false,
                 models: Vec::new(),
                 active_model: "未连接".to_string(),
             });
             let _ = evt_tx.send(WorkerEvent::Error(format!(
-                "未能连接 [{}] ({})（仍可正常搜索与直连 SSH）: {e}",
+                "未连接 [{}] ({}) — 按 Ctrl+P 可在界面直接配置 API: {e}",
                 profile.name, profile.base_url
             )));
         }
@@ -354,7 +418,7 @@ fn emit_config_snapshot(path: &PathBuf, content: &str, evt_tx: &Sender<WorkerEve
     let audit_lines = doc
         .audit_warnings()
         .into_iter()
-        .map(|w| format!("⚠️ [{}] {}", w.code, w.message))
+        .map(|w| format!("⚠ [{}] {}", w.code, w.message))
         .collect();
     let perm_warning = check_permissions(path);
     let _ = evt_tx.send(WorkerEvent::ConfigLoaded {

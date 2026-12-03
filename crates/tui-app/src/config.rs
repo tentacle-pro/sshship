@@ -23,7 +23,7 @@ pub struct AppConfig {
     pub providers: Vec<ProviderProfile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderProfile {
     pub name: String,
     pub base_url: String,
@@ -170,6 +170,36 @@ pub fn load_or_init_config() -> (PathBuf, AppConfig, Option<String>) {
             Some(format!("读取 config.toml 失败，已回退默认配置: {e}")),
         ),
     }
+}
+
+/// Save `AppConfig` back to `~/.config/sshship/config.toml` atomically with `0600` permissions.
+pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let serialized = toml::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension("toml.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+    f.write_all(serialized.as_bytes())
+        .map_err(|e| format!("写入配置失败: {e}"))?;
+    f.sync_all().map_err(|e| format!("刷盘失败: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("替换配置文件失败: {e}"))?;
+    Ok(())
 }
 
 fn write_starter_config(path: &Path) -> std::io::Result<()> {
