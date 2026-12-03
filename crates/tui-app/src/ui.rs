@@ -854,10 +854,15 @@ pub fn SshshipApp() -> impl IntoElement {
     });
     on_key("ctrl+g", move |_| check_full_config());
     on_key("ctrl+y", move |_| confirm_proposal());
-    on_key("ctrl+n", move |_| reject_proposal());
+    on_key("ctrl+n", move |_| {
+        if bridge().has_pending_proposal.load(Ordering::SeqCst) {
+            reject_proposal();
+        } else {
+            open_new_bootstrap();
+        }
+    });
     on_key("ctrl+r", move |_| send_cmd(WorkerCmd::ReloadConfig));
     on_key("ctrl+p", move |_| toggle_settings());
-    on_key("ctrl+b", move |_| toggle_bootstrap());
     on_key("ctrl+l", move |_| {
         let next = lang.get().toggle();
         set_current_lang(next);
@@ -1073,7 +1078,15 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     .to_string()
                                                 })
                                                 .submit_behavior(SubmitBehavior::BlurAndSubmit)
+                                                .on_focus(move || {
+                                                    chat_ref.blur();
+                                                    bridge()
+                                                        .in_hosts_pane
+                                                        .store(false, Ordering::SeqCst);
+                                                    active_pane.set(ActivePane::Search);
+                                                })
                                                 .on_change(move |s: &str| {
+                                                    active_pane.set(ActivePane::Search);
                                                     filter_query.set(s.to_owned());
                                                 })
                                                 .on_submit(move |_: &str| {
@@ -2809,10 +2822,10 @@ pub fn SshshipApp() -> impl IntoElement {
                         (Lang::Zh, ActivePane::Search) => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         (Lang::En, ActivePane::Search) => "SEARCH · filter · Enter/Esc back to HOSTS",
                         (Lang::Zh, ActivePane::Chat) => {
-                            "CHAT · Enter 发送 · Shift+Enter 换行 · Esc 切主机 · Ctrl+B 接入主机"
+                            "CHAT · Enter 发送 · Shift+Enter 换行 · Esc 切主机 · Ctrl+N 新建主机"
                         }
                         (Lang::En, ActivePane::Chat) => {
-                            "CHAT · Enter send · Shift+Enter newline · Esc HOSTS · Ctrl+B bootstrap"
+                            "CHAT · Enter send · Shift+Enter newline · Esc HOSTS · Ctrl+N new host"
                         }
                         (Lang::Zh, ActivePane::Settings) => {
                             "SETTINGS · 填完点击[保存并连接]写入 config.toml · Esc 返回"

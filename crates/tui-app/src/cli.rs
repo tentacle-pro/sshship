@@ -176,7 +176,7 @@ KEYS IN TUI:
   Tab / Esc               Switch focus between HOSTS and Chat
   Ctrl+Y / Ctrl+N         Confirm or reject pending AI proposal
   Ctrl+P                  Open local LLM provider API settings
-  Ctrl+B / n (in HOSTS)   Open New Host Bootstrap wizard
+  Ctrl+N / n (in HOSTS)   Open New Host Bootstrap wizard (Ctrl+N also rejects pending proposal)
   Ctrl+R                  Reload ~/.ssh/config from disk
   Ctrl+Q                  Quit sshship"
 }
