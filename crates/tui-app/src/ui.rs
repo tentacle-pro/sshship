@@ -377,7 +377,23 @@ pub fn SshshipApp() -> impl IntoElement {
         chat_ref.focus();
     };
 
+    let notify_busy = move || {
+        push_entry(
+            ChatEntryKind::System,
+            tr(
+                lang.get(),
+                "◐ Model is responding — input and config panels are locked until it finishes.",
+                "◐ 模型正在响应中，输入框与配置面板已暂时锁定，请等待完成。",
+            )
+            .to_string(),
+        );
+    };
+
     let toggle_settings = move || {
+        if busy.get() {
+            notify_busy();
+            return;
+        }
         form_error.set(None);
         pending_delete_provider.set(None);
         if active_pane.get() == ActivePane::Settings {
@@ -391,6 +407,10 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let open_new_bootstrap = move || {
+        if busy.get() {
+            notify_busy();
+            return;
+        }
         boot_error.set(None);
         if active_pane.get() == ActivePane::Bootstrap {
             focus_chat();
@@ -412,6 +432,10 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let open_selected_bootstrap = move || {
+        if busy.get() {
+            notify_busy();
+            return;
+        }
         boot_error.set(None);
         if active_pane.get() == ActivePane::Bootstrap {
             focus_chat();
@@ -540,6 +564,11 @@ pub fn SshshipApp() -> impl IntoElement {
                     }
                     WorkerEvent::Busy(is_busy) => {
                         busy.set(is_busy);
+                        if is_busy {
+                            chat_ref.blur();
+                        } else if active_pane.get() == ActivePane::Chat {
+                            chat_ref.focus();
+                        }
                         // Only arm Ctrl+Y / Ctrl+N approval once the AI turn has finished so the
                         // worker is immediately ready to process ConfirmProposal without queuing.
                         let ready = !is_busy && proposal.get().is_some();
@@ -2327,43 +2356,74 @@ pub fn SshshipApp() -> impl IntoElement {
                                                         }),
                                                     ),
                                             )
-                                            .child(
-                                                input()
-                                                    .element_ref(&chat_ref)
-                                                    .flex_1()
-                                                    .border_t_1()
-                                                    .border_b_1()
-                                                    .border_color(move || {
-                                                        if active_pane.get() == ActivePane::Chat {
-                                                            theme().primary
-                                                        } else {
-                                                            theme().border
-                                                        }
-                                                    })
-                                                    .pr(px(16.0))
-                                                    .py(px(16.0))
-                                                    .multiline(true)
-                                                    .submit_behavior(SubmitBehavior::Submit)
-                                                    .auto_focus(true)
-                                                    .value(move || chat_draft.get())
-                                                    .on_change(move |s: &str| {
-                                                        active_pane.set(ActivePane::Chat);
-                                                        chat_draft.set(s.to_owned());
-                                                    })
-                                                    .on_submit(move |s: &str| {
-                                                        let trimmed = s.trim().to_string();
-                                                        if !trimmed.is_empty() && !busy.get() {
-                                                            push_entry(
-                                                                ChatEntryKind::User,
-                                                                trimmed.clone(),
-                                                            );
-                                                            chat_draft.set(String::new());
-                                                            send_cmd(WorkerCmd::SendMessage(
-                                                                trimmed,
-                                                            ));
-                                                        }
-                                                    }),
-                                            ),
+                                            .child(when(
+                                                move || !busy.get(),
+                                                move || {
+                                                    input()
+                                                        .element_ref(&chat_ref)
+                                                        .flex_1()
+                                                        .border_t_1()
+                                                        .border_b_1()
+                                                        .border_color(move || {
+                                                            if active_pane.get()
+                                                                == ActivePane::Chat
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().border
+                                                            }
+                                                        })
+                                                        .pr(px(16.0))
+                                                        .py(px(16.0))
+                                                        .multiline(true)
+                                                        .submit_behavior(SubmitBehavior::Submit)
+                                                        .auto_focus(true)
+                                                        .value(move || chat_draft.get())
+                                                        .on_change(move |s: &str| {
+                                                            active_pane.set(ActivePane::Chat);
+                                                            chat_draft.set(s.to_owned());
+                                                        })
+                                                        .on_submit(move |s: &str| {
+                                                            let trimmed = s.trim().to_string();
+                                                            if !trimmed.is_empty() && !busy.get() {
+                                                                push_entry(
+                                                                    ChatEntryKind::User,
+                                                                    trimmed.clone(),
+                                                                );
+                                                                chat_draft.set(String::new());
+                                                                busy.set(true);
+                                                                chat_ref.blur();
+                                                                send_cmd(WorkerCmd::SendMessage(
+                                                                    trimmed,
+                                                                ));
+                                                            }
+                                                        })
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || busy.get(),
+                                                move || {
+                                                    view()
+                                                        .flex_1()
+                                                        .border_t_1()
+                                                        .border_b_1()
+                                                        .border_color(move || theme().border)
+                                                        .pr(px(16.0))
+                                                        .py(px(16.0))
+                                                        .child(
+                                                            text(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "◐ Model responding — input & panels locked until done...",
+                                                                    "◐ 模型响应中 — 输入框与配置面板已锁定，完成后自动解锁...",
+                                                                )
+                                                            })
+                                                            .text_color(move || {
+                                                                theme().muted_foreground
+                                                            }),
+                                                        )
+                                                },
+                                            )),
                                     )
                             },
                         )),
@@ -2717,7 +2777,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                         .px_1()
                                         .bg(move || theme().secondary)
                                         .text_color(move || theme().secondary_foreground)
-                                        .on_press(move || send_cmd(WorkerCmd::RollbackLatest))
+                                        .on_press(move || {
+                                            if busy.get() {
+                                                notify_busy();
+                                            } else {
+                                                send_cmd(WorkerCmd::RollbackLatest);
+                                            }
+                                        })
                                         .child(
                                             text(move || {
                                                 tr(lang.get(), "[Rollback Config]", "[回滚配置]")
