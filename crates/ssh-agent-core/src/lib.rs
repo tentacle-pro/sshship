@@ -105,7 +105,9 @@ mod tests {
             "hostname": "10.0.1.30",
             "port": "2222",
             "user": "deploy",
-            "proxy_jump": "bastion-hk"
+            "proxy_jump": "bastion-hk",
+            "setup_ed25519_key": false,
+            "save_to_keychain": false
         })
         .to_string();
 
@@ -117,6 +119,8 @@ mod tests {
         assert_eq!(prefill.port, "2222");
         assert_eq!(prefill.user, "deploy");
         assert_eq!(prefill.proxy_jump.as_deref(), Some("bastion-hk"));
+        assert_eq!(prefill.setup_ed25519_key, Some(false));
+        assert_eq!(prefill.save_to_keychain, Some(false));
     }
 
     #[test]

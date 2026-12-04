@@ -52,6 +52,8 @@ pub struct BootstrapPrefill {
     pub note: Option<String>,
     #[serde(default)]
     pub setup_ed25519_key: Option<bool>,
+    #[serde(default)]
+    pub save_to_keychain: Option<bool>,
 }
 
 /// Outcome of executing a single tool call.
@@ -253,7 +255,8 @@ pub fn tool_definitions() -> Vec<Value> {
                         "user": { "type": "string", "description": "登录用户名" },
                         "proxy_jump": { "type": "string", "description": "可选跳板机别名" },
                         "note": { "type": "string", "description": "可选主机备注（最多 50 个字符）" },
-                        "setup_ed25519_key": { "type": "boolean", "description": "是否默认勾选生成独立 ed25519 密钥并 ssh-copy-id；若用户明确只想把密码存入钥匙串而不生成密钥，请传 false" }
+                        "setup_ed25519_key": { "type": "boolean", "description": "是否默认勾选生成独立 ed25519 密钥并 ssh-copy-id；若用户明确只想把密码存入钥匙串而不生成密钥，请传 false" },
+                        "save_to_keychain": { "type": "boolean", "description": "是否默认勾选将密码存入 macOS 钥匙串；若用户明确表示不要保存密码到钥匙串，请传 false" }
                     },
                     "required": ["alias", "hostname", "user"]
                 }
@@ -585,6 +588,7 @@ pub fn execute_tool_with_context(
                 .map(truncate_host_note)
                 .filter(|s| !s.is_empty());
             let setup_ed25519_key = args.get("setup_ed25519_key").and_then(Value::as_bool);
+            let save_to_keychain = args.get("save_to_keychain").and_then(Value::as_bool);
 
             let prefill = BootstrapPrefill {
                 alias: alias.to_string(),
@@ -594,6 +598,7 @@ pub fn execute_tool_with_context(
                 proxy_jump,
                 note,
                 setup_ed25519_key,
+                save_to_keychain,
             };
             ToolExecution {
                 output: serde_json::json!({

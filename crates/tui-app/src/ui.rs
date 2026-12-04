@@ -435,6 +435,7 @@ pub fn SshshipApp() -> impl IntoElement {
             boot_proxy.set(String::new());
             boot_note.set(String::new());
             boot_password.set(String::new());
+            boot_save_keychain.set(true);
             boot_setup_key.set(true);
             boot_is_edit.set(false);
             chat_ref.blur();
@@ -549,6 +550,7 @@ pub fn SshshipApp() -> impl IntoElement {
                         boot_user.set(prefill.user);
                         boot_proxy.set(prefill.proxy_jump.unwrap_or_default());
                         boot_note.set(prefill.note.unwrap_or_default());
+                        boot_save_keychain.set(prefill.save_to_keychain.unwrap_or(true));
                         boot_setup_key.set(prefill.setup_ed25519_key.unwrap_or(true));
                         boot_password.set(String::new());
                         chat_ref.blur();
