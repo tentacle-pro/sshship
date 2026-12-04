@@ -1,6 +1,6 @@
 //! Safe block-level editing operations and static configuration audits.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,6 +40,8 @@ pub enum EditError {
     HostNotFound(String),
     #[error("host `{0}` is part of a multi-pattern Host block ({1}); refusing implicit delete")]
     MultiPatternHost(String, String),
+    #[error("host alias `{0}` already exists in config")]
+    DuplicateAlias(String),
 }
 
 /// OpenSSH directives that accumulate multiple values instead of first-match-wins overwrite.
@@ -113,6 +115,144 @@ impl ConfigDocument {
         );
         self.trailing_newline = true;
         Ok(())
+    }
+
+    /// Return true if any `Host` block defines `alias` as one of its patterns.
+    pub fn has_host_alias(&self, alias: &str) -> bool {
+        let target = alias.trim();
+        !target.is_empty()
+            && self.blocks.iter().any(|b| match b {
+                Block::Host(h) => h.patterns.iter().any(|p| p == target),
+                _ => false,
+            })
+    }
+
+    /// Rename a single-pattern `Host <old_alias>` block in-place to `new_alias`.
+    /// Rejects duplicate aliases and multi-pattern `Host` blocks.
+    pub fn rename_host(&mut self, old_alias: &str, new_alias: &str) -> Result<(), EditError> {
+        validate_alias(old_alias)?;
+        validate_alias(new_alias)?;
+        if old_alias == new_alias {
+            return Ok(());
+        }
+        if self.has_host_alias(new_alias) {
+            return Err(EditError::DuplicateAlias(new_alias.to_string()));
+        }
+
+        for block in &mut self.blocks {
+            if let Block::Host(h) = block
+                && h.patterns.iter().any(|p| p == old_alias)
+            {
+                if h.patterns.len() > 1 {
+                    return Err(EditError::MultiPatternHost(
+                        old_alias.to_string(),
+                        h.patterns.join(" "),
+                    ));
+                }
+                h.header_raw = if new_alias.contains(char::is_whitespace) {
+                    format!("Host \"{new_alias}\"")
+                } else {
+                    format!("Host {new_alias}")
+                };
+                h.patterns = vec![new_alias.to_string()];
+                return Ok(());
+            }
+        }
+
+        Err(EditError::HostNotFound(old_alias.to_string()))
+    }
+
+    /// Replace an `IdentityFile` directive in `alias` whose expanded path matches `old_path`.
+    /// Returns `true` if a matching directive was updated.
+    pub fn replace_identity_file(
+        &mut self,
+        alias: &str,
+        old_path: &Path,
+        new_value: &str,
+    ) -> Result<bool, EditError> {
+        validate_alias(alias)?;
+        let block = self
+            .find_exact_host_mut(alias)
+            .ok_or_else(|| EditError::HostNotFound(alias.to_string()))?;
+
+        let mut updated = false;
+        for item in &mut block.items {
+            if let LineItem::Directive(d) = item
+                && d.key.eq_ignore_ascii_case("IdentityFile")
+            {
+                let cleaned = d.value.trim().trim_matches('"').trim_matches('\'');
+                if expand_tilde(cleaned) == old_path {
+                    d.set_value(new_value);
+                    updated = true;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Return aliases of other `Host` blocks (excluding `exclude_alias`) whose explicit `IdentityFile`
+    /// resolves to `target_path`.
+    pub fn hosts_referencing_identity(
+        &self,
+        target_path: &Path,
+        exclude_alias: &str,
+    ) -> Vec<String> {
+        let mut refs = Vec::new();
+        for block in &self.blocks {
+            if let Block::Host(h) = block {
+                if h.patterns.iter().any(|p| p == exclude_alias) {
+                    continue;
+                }
+                let matches = h.all_directive_values("IdentityFile").into_iter().any(|v| {
+                    let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+                    !cleaned.is_empty() && expand_tilde(cleaned) == target_path
+                });
+                if matches && let Some(primary) = h.patterns.first() {
+                    refs.push(primary.clone());
+                }
+            }
+        }
+        refs
+    }
+
+    /// Return aliases of other `Host` blocks (excluding `exclude_alias`) whose `ProxyJump`
+    /// references `target_alias`.
+    pub fn hosts_referencing_proxy_jump(
+        &self,
+        target_alias: &str,
+        exclude_alias: &str,
+    ) -> Vec<String> {
+        let mut refs = Vec::new();
+        for block in &self.blocks {
+            if let Block::Host(h) = block {
+                if h.patterns.iter().any(|p| p == exclude_alias) {
+                    continue;
+                }
+                let matches = h
+                    .first_directive_value("ProxyJump")
+                    .is_some_and(|pj| {
+                        pj.split(',').any(|hop| {
+                            let cleaned = hop.trim().trim_matches('"').trim_matches('\'');
+                            let without_scheme =
+                                cleaned.strip_prefix("ssh://").unwrap_or(cleaned);
+                            let host_port = without_scheme
+                                .rsplit_once('@')
+                                .map(|(_, hp)| hp)
+                                .unwrap_or(without_scheme);
+                            let host_only = host_port
+                                .rsplit_once(':')
+                                .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
+                                .map(|(h, _)| h)
+                                .unwrap_or(host_port);
+                            host_only == target_alias
+                        })
+                    });
+                if matches && let Some(primary) = h.patterns.first() {
+                    refs.push(primary.clone());
+                }
+            }
+        }
+        refs
     }
 
     /// Set or clear the `# sshship:note ...` comment on an exact single-pattern `Host <alias>` block.

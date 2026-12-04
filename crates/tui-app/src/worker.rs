@@ -7,10 +7,11 @@ use std::thread;
 
 use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient};
 use ssh_config_core::{
-    ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, audit_startup_permissions,
-    check_config_full, copy_public_key_with_askpass, delete_password, ensure_ed25519_key,
-    expand_tilde, has_password, inspect_effective_config, keychain_account, list_backups,
-    restore_backup, set_password, sync_terminfo, write_config_safely,
+    ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, KeyRenameOutcome,
+    audit_startup_permissions, check_config_full, copy_public_key_with_askpass, delete_password,
+    ensure_ed25519_key, expand_tilde, has_password, inspect_effective_config, keychain_account,
+    list_backups, rename_or_copy_managed_key, restore_backup, sanitize_alias_for_key,
+    set_password, sshship_keys_dir, sync_terminfo, write_config_safely,
 };
 
 use crate::cli::CliOptions;
@@ -19,6 +20,7 @@ use crate::i18n::{Lang, current_lang, t};
 
 #[derive(Debug, Clone)]
 pub struct BootstrapRequest {
+    pub original_alias: Option<String>,
     pub alias: String,
     pub hostname: String,
     pub port: String,
@@ -741,6 +743,112 @@ fn run_host_bootstrap(
     req: BootstrapRequest,
     evt_tx: &Sender<WorkerEvent>,
 ) {
+    let new_alias = req.alias.trim().to_string();
+    let original_alias = req
+        .original_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let is_rename = original_alias
+        .as_deref()
+        .is_some_and(|orig| orig != new_alias);
+
+    let current = read_config_or_empty(&opts.config_path);
+    let mut doc = ConfigDocument::parse(&current);
+
+    if (original_alias.is_none() || is_rename) && doc.has_host_alias(&new_alias) {
+        let msg = match current_lang() {
+            Lang::Zh => format!(
+                "主机别名 `{new_alias}` 已存在，禁止重名覆盖（请换一个别名）。"
+            ),
+            Lang::En => format!(
+                "Host alias `{new_alias}` already exists; refusing to overwrite."
+            ),
+        };
+        let _ = evt_tx.send(WorkerEvent::Error(msg));
+        return;
+    }
+
+    if is_rename {
+        let old_alias = original_alias.as_deref().unwrap();
+        if let Err(e) = doc.rename_host(old_alias, &new_alias) {
+            session.record_runtime_event(&format!(
+                "rename_host `{old_alias}` -> `{new_alias}` failed: {e}"
+            ));
+            let msg = match current_lang() {
+                Lang::Zh => format!("重命名主机 `{old_alias}` -> `{new_alias}` 失败: {e}"),
+                Lang::En => format!("Failed to rename host `{old_alias}` -> `{new_alias}`: {e}"),
+            };
+            let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                message: msg,
+                alias: Some(old_alias.to_string()),
+            });
+            return;
+        }
+
+        let expected_old_key =
+            sshship_keys_dir().join(format!("id_ed25519_{}", sanitize_alias_for_key(old_alias)));
+        let has_old_managed_key = doc
+            .explicit_identity_files(&new_alias)
+            .into_iter()
+            .any(|raw| expand_tilde(&raw) == expected_old_key);
+
+        if has_old_managed_key && expected_old_key.is_file() {
+            let shared_by = doc.hosts_referencing_identity(&expected_old_key, &new_alias);
+            match rename_or_copy_managed_key(&expected_old_key, &new_alias, !shared_by.is_empty())
+            {
+                Ok(outcome) => {
+                    let new_tilde = outcome.tilde_path();
+                    let _ = doc.replace_identity_file(&new_alias, &expected_old_key, &new_tilde);
+                    let log_msg = match (&outcome, current_lang()) {
+                        (KeyRenameOutcome::Renamed(_), Lang::Zh) => {
+                            format!("已同步重命名受管密钥至 {new_tilde}")
+                        }
+                        (KeyRenameOutcome::Renamed(_), Lang::En) => {
+                            format!("Renamed managed key to {new_tilde}")
+                        }
+                        (KeyRenameOutcome::Copied(_), Lang::Zh) => format!(
+                            "受管密钥仍被 [{}] 引用，已复制为 {new_tilde}（保留原密钥）",
+                            shared_by.join(", ")
+                        ),
+                        (KeyRenameOutcome::Copied(_), Lang::En) => format!(
+                            "Old key is still referenced by [{}]; copied to {new_tilde} (kept original)",
+                            shared_by.join(", ")
+                        ),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::SuccessLog(log_msg));
+                }
+                Err(e) => {
+                    let warn_msg = match current_lang() {
+                        Lang::Zh => format!(
+                            "受管密钥同步改名未执行（已保留原 IdentityFile 防止覆盖）: {e}"
+                        ),
+                        Lang::En => format!(
+                            "Skipped renaming managed key (kept original IdentityFile): {e}"
+                        ),
+                    };
+                    let _ = evt_tx.send(WorkerEvent::Error(warn_msg));
+                }
+            }
+        }
+
+        let pj_refs = doc.hosts_referencing_proxy_jump(old_alias, &new_alias);
+        if !pj_refs.is_empty() {
+            let pj_msg = match current_lang() {
+                Lang::Zh => format!(
+                    "提示：主机 [{}] 的 ProxyJump 仍引用旧别名 `{old_alias}`，请按需同步更新。",
+                    pj_refs.join(", ")
+                ),
+                Lang::En => format!(
+                    "Note: ProxyJump in [{}] still references old alias `{old_alias}`; update if needed.",
+                    pj_refs.join(", ")
+                ),
+            };
+            let _ = evt_tx.send(WorkerEvent::SystemLog(pj_msg));
+        }
+    }
+
     let port = if req.port.trim().is_empty() {
         "22".to_string()
     } else {
@@ -888,8 +996,6 @@ fn run_host_bootstrap(
         let _ = delete_password(&account);
     }
 
-    let current = read_config_or_empty(&opts.config_path);
-    let mut doc = ConfigDocument::parse(&current);
     let mut directives = vec![
         DirectiveSpec::new("HostName", req.hostname.trim()),
         DirectiveSpec::new("User", req.user.trim()),

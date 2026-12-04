@@ -364,6 +364,7 @@ pub fn SshshipApp() -> impl IntoElement {
     let pending_delete_provider = signal(Option::<usize>::None);
 
     // Host bootstrap wizard drafts (password is masked & never sent to AI)
+    let boot_original_alias = signal(Option::<String>::None);
     let boot_alias = signal(String::new());
     let boot_hostname = signal(String::new());
     let boot_port = signal("22".to_string());
@@ -466,6 +467,7 @@ pub fn SshshipApp() -> impl IntoElement {
         if active_pane.get() == ActivePane::Bootstrap {
             focus_chat();
         } else {
+            boot_original_alias.set(None);
             boot_alias.set(String::new());
             boot_hostname.set(String::new());
             boot_port.set("22".to_string());
@@ -495,6 +497,7 @@ pub fn SshshipApp() -> impl IntoElement {
         if let Some(alias) = selected_alias.get()
             && let Some(h) = hosts.get().into_iter().find(|h| h.alias == alias && !h.is_wildcard)
         {
+            boot_original_alias.set(Some(h.alias.clone()));
             boot_alias.set(h.alias);
             boot_hostname.set(h.hostname.unwrap_or_default());
             boot_port.set(h.port.unwrap_or_else(|| "22".to_string()));
@@ -582,6 +585,11 @@ pub fn SshshipApp() -> impl IntoElement {
                     WorkerEvent::BootstrapOpened(prefill) => {
                         let exists = hosts.get().iter().any(|h| h.alias == prefill.alias);
                         boot_is_edit.set(exists);
+                        boot_original_alias.set(if exists {
+                            Some(prefill.alias.clone())
+                        } else {
+                            None
+                        });
                         boot_alias.set(prefill.alias);
                         boot_hostname.set(prefill.hostname);
                         boot_port.set(prefill.port);
@@ -850,6 +858,7 @@ pub fn SshshipApp() -> impl IntoElement {
     };
 
     let submit_bootstrap = move || {
+        let original_alias = boot_original_alias.get();
         let alias = boot_alias.get().trim().to_string();
         let hostname = boot_hostname.get().trim().to_string();
         let user = boot_user.get().trim().to_string();
@@ -862,6 +871,27 @@ pub fn SshshipApp() -> impl IntoElement {
             .to_string();
             push_entry(ChatEntryKind::Error, msg);
             return;
+        }
+        let is_rename = original_alias
+            .as_deref()
+            .is_some_and(|orig| orig.trim() != alias);
+        if original_alias.is_none() || is_rename {
+            let duplicate = hosts.get().into_iter().any(|h| {
+                !h.is_wildcard
+                    && (h.alias == alias || h.patterns.iter().any(|p| p == &alias))
+            });
+            if duplicate {
+                let msg = match lang.get() {
+                    Lang::Zh => format!(
+                        "主机别名 `{alias}` 已存在，禁止重名提交，请修改后再保存。"
+                    ),
+                    Lang::En => format!(
+                        "Host alias `{alias}` already exists; choose a unique alias before saving."
+                    ),
+                };
+                push_entry(ChatEntryKind::Error, msg);
+                return;
+            }
         }
         let port = {
             let p = boot_port.get().trim().to_string();
@@ -876,7 +906,12 @@ pub fn SshshipApp() -> impl IntoElement {
         // Immediately clear plaintext password from UI signal memory
         boot_password.set(String::new());
 
+        if is_rename {
+            selected_alias.set(Some(alias.clone()));
+        }
+        boot_original_alias.set(None);
         send_cmd(WorkerCmd::BootstrapHost(BootstrapRequest {
+            original_alias,
             alias,
             hostname,
             port,

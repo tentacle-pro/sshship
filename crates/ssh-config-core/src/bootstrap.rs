@@ -54,6 +54,24 @@ pub struct KeyImportReceipt {
     pub copied_pub: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRenameOutcome {
+    Renamed(PathBuf),
+    Copied(PathBuf),
+}
+
+impl KeyRenameOutcome {
+    pub fn private_key_path(&self) -> &Path {
+        match self {
+            KeyRenameOutcome::Renamed(p) | KeyRenameOutcome::Copied(p) => p,
+        }
+    }
+
+    pub fn tilde_path(&self) -> String {
+        to_tilde_path(self.private_key_path())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BootstrapError {
     #[error("ssh -G inspection failed: {0}")]
@@ -74,6 +92,8 @@ pub enum BootstrapError {
     SourceKeyNotFound(PathBuf),
     #[error("managed key already exists at {0} (pass overwrite=true to replace)")]
     TargetKeyExists(PathBuf),
+    #[error("target managed key already exists at {0}; refusing to overwrite")]
+    ManagedKeyConflict(PathBuf),
 }
 
 /// Resolve the authentication strategy for `alias` using the 3-tier priority chain:
@@ -255,6 +275,66 @@ pub fn ensure_ed25519_key(alias: &str) -> Result<KeyGenOutcome, BootstrapError> 
     }
 
     Ok(KeyGenOutcome::Created(key_path))
+}
+
+/// Rename (or copy when `keep_old_if_shared` is true) a `sshship`-managed key pair
+/// (`~/.config/sshship/keys/id_ed25519_<old>`) to `id_ed25519_<new_alias>`.
+/// Refuses to overwrite if the destination key already exists.
+pub fn rename_or_copy_managed_key(
+    old_key_path: &Path,
+    new_alias: &str,
+    keep_old_if_shared: bool,
+) -> Result<KeyRenameOutcome, BootstrapError> {
+    let keys_dir = sshship_keys_dir();
+    rename_or_copy_managed_key_in_dir(old_key_path, &keys_dir, new_alias, keep_old_if_shared)
+}
+
+/// Lower-level helper for renaming/copying a managed key inside an explicit `keys_dir` (useful for tests).
+pub fn rename_or_copy_managed_key_in_dir(
+    old_key_path: &Path,
+    keys_dir: &Path,
+    new_alias: &str,
+    keep_old_if_shared: bool,
+) -> Result<KeyRenameOutcome, BootstrapError> {
+    if !old_key_path.is_file() {
+        return Err(BootstrapError::SourceKeyNotFound(old_key_path.to_path_buf()));
+    }
+    if old_key_path.parent() != Some(keys_dir) {
+        return Err(BootstrapError::InvalidKeyName(
+            old_key_path.display().to_string(),
+        ));
+    }
+
+    let safe_name = sanitize_alias_for_key(new_alias);
+    let new_key_path = keys_dir.join(format!("id_ed25519_{safe_name}"));
+    if new_key_path == old_key_path {
+        set_mode(&new_key_path, 0o600);
+        return Ok(KeyRenameOutcome::Renamed(new_key_path));
+    }
+    if new_key_path.exists() {
+        return Err(BootstrapError::ManagedKeyConflict(new_key_path));
+    }
+
+    let old_pub = PathBuf::from(format!("{}.pub", old_key_path.display()));
+    let new_pub = PathBuf::from(format!("{}.pub", new_key_path.display()));
+
+    if keep_old_if_shared {
+        fs::copy(old_key_path, &new_key_path)?;
+        set_mode(&new_key_path, 0o600);
+        if old_pub.is_file() {
+            fs::copy(&old_pub, &new_pub)?;
+            set_mode(&new_pub, 0o644);
+        }
+        Ok(KeyRenameOutcome::Copied(new_key_path))
+    } else {
+        fs::rename(old_key_path, &new_key_path)?;
+        set_mode(&new_key_path, 0o600);
+        if old_pub.is_file() {
+            fs::rename(&old_pub, &new_pub)?;
+            set_mode(&new_pub, 0o644);
+        }
+        Ok(KeyRenameOutcome::Renamed(new_key_path))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

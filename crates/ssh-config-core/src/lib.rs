@@ -12,8 +12,9 @@ pub mod validator;
 
 pub use bootstrap::{
     ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, KeyImportReceipt,
-    PermissionIssue, audit_startup_permissions, copy_public_key_with_askpass, ensure_ed25519_key,
-    expand_tilde, import_key_to_dir, import_key_to_managed_dir, resolve_auth_strategy,
+    KeyRenameOutcome, PermissionIssue, audit_startup_permissions, copy_public_key_with_askpass,
+    ensure_ed25519_key, expand_tilde, import_key_to_dir, import_key_to_managed_dir,
+    rename_or_copy_managed_key, rename_or_copy_managed_key_in_dir, resolve_auth_strategy,
     sanitize_alias_for_key, sshship_keys_dir, sync_terminfo, to_tilde_path,
     validate_managed_key_name,
 };
@@ -652,6 +653,94 @@ Host loop-b
         let bad_alias = diagnose_host_connection(&cfg_path, "-oProxyCommand=evil");
         assert!(!bad_alias.config_syntax_ok);
         assert!(!bad_alias.probe.attempted);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_host_enforces_uniqueness_and_updates_proxy_jump_refs() {
+        let cfg = "\
+Host web-old
+  HostName 10.0.0.1
+  User ops
+  IdentityFile ~/.config/sshship/keys/id_ed25519_web-old
+
+Host db
+  HostName 10.0.0.2
+  ProxyJump web-old
+
+Host multi-a multi-b
+  HostName 10.0.0.3
+";
+        let mut doc = ConfigDocument::parse(cfg);
+        assert!(doc.has_host_alias("web-old"));
+        assert!(doc.has_host_alias("multi-b"));
+        assert!(!doc.has_host_alias("web-new"));
+
+        // Duplicate target must be rejected
+        assert!(matches!(
+            doc.rename_host("web-old", "db"),
+            Err(EditError::DuplicateAlias(_))
+        ));
+        // Multi-pattern block cannot be implicitly renamed
+        assert!(matches!(
+            doc.rename_host("multi-a", "multi-c"),
+            Err(EditError::MultiPatternHost(_, _))
+        ));
+
+        // Valid rename updates in-place without leaving old block
+        doc.rename_host("web-old", "web-new").unwrap();
+        assert!(!doc.has_host_alias("web-old"));
+        assert!(doc.has_host_alias("web-new"));
+        assert_eq!(doc.hosts_referencing_proxy_jump("web-old", "web-new"), vec!["db"]);
+
+        let old_key = expand_tilde("~/.config/sshship/keys/id_ed25519_web-old");
+        assert!(doc.hosts_referencing_identity(&old_key, "web-new").is_empty());
+        assert!(
+            doc.replace_identity_file(
+                "web-new",
+                &old_key,
+                "~/.config/sshship/keys/id_ed25519_web-new"
+            )
+            .unwrap()
+        );
+        assert!(
+            doc.to_config_string()
+                .contains("IdentityFile ~/.config/sshship/keys/id_ed25519_web-new")
+        );
+    }
+
+    #[test]
+    fn rename_or_copy_managed_key_handles_rename_shared_copy_and_conflict() {
+        let base = std::env::temp_dir().join(format!("sshship-key-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let keys_dir = base.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+
+        let old_key = keys_dir.join("id_ed25519_old");
+        let old_pub = keys_dir.join("id_ed25519_old.pub");
+        std::fs::write(&old_key, "PRIV").unwrap();
+        std::fs::write(&old_pub, "PUB").unwrap();
+
+        // Shared copy keeps old key and creates new key
+        let copied = rename_or_copy_managed_key_in_dir(&old_key, &keys_dir, "shared", true).unwrap();
+        assert!(matches!(copied, KeyRenameOutcome::Copied(_)));
+        assert!(old_key.is_file());
+        assert!(old_pub.is_file());
+        assert!(keys_dir.join("id_ed25519_shared").is_file());
+        assert!(keys_dir.join("id_ed25519_shared.pub").is_file());
+
+        // Conflict when target already exists
+        let conflict = rename_or_copy_managed_key_in_dir(&old_key, &keys_dir, "shared", false);
+        assert!(matches!(conflict, Err(BootstrapError::ManagedKeyConflict(_))));
+
+        // Exclusive rename moves both private and .pub
+        let renamed = rename_or_copy_managed_key_in_dir(&old_key, &keys_dir, "new", false).unwrap();
+        assert!(matches!(renamed, KeyRenameOutcome::Renamed(_)));
+        assert!(!old_key.exists());
+        assert!(!old_pub.exists());
+        assert!(keys_dir.join("id_ed25519_new").is_file());
+        assert!(keys_dir.join("id_ed25519_new.pub").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
     }
