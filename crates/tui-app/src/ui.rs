@@ -247,6 +247,40 @@ pub fn copy_to_system_clipboard(text: &str) {
     let _ = text;
 }
 
+const GITHUB_URL: &str = "https://github.com/tentacle-pro/sshship";
+const TWITTER_URL: &str = "https://x.com/GANDAOfoo";
+
+/// Open an external HTTP/HTTPS URL in the system default browser without blocking the TUI.
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 fn drain_events() -> Vec<WorkerEvent> {
     let mut out = Vec::new();
     if let Some(rx) = bridge().evt_rx.lock().unwrap().as_ref() {
@@ -959,6 +993,28 @@ pub fn SshshipApp() -> impl IntoElement {
                         .flex_row()
                         .gap_1()
                         .items_center()
+                        .child(
+                            view()
+                                .px_1()
+                                .bg(move || theme().secondary)
+                                .text_color(move || theme().secondary_foreground)
+                                .on_press(move || open_external_url(GITHUB_URL))
+                                .child(
+                                    text("🐙 GitHub")
+                                        .__link_href(|| Some(SharedString::from(GITHUB_URL))),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .px_1()
+                                .bg(move || theme().secondary)
+                                .text_color(move || theme().secondary_foreground)
+                                .on_press(move || open_external_url(TWITTER_URL))
+                                .child(
+                                    text("🐦")
+                                        .__link_href(|| Some(SharedString::from(TWITTER_URL))),
+                                ),
+                        )
                         .child(
                             text(move || {
                                 let dot = if connected.get() { "●" } else { "○" };
