@@ -23,7 +23,7 @@ crossterm = "0.29"
 env_logger = "0.11"
 nsh-base = "0.7.2"
 nsh-core = "0.7.2"
-nsh-platform-tui = { version = "0.7.2", default-features = false, features = ["run-app"] }
+nsh-platform-tui = { version = "0.7.2", default-features = false, features = ["run-app", "svg"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 security-framework = "3"
