@@ -20,11 +20,19 @@
 ## 仓库目录结构
 
 - `docs/`：产品、架构、技术验证与决策记录文档（见 [docs/AGENTS.md](docs/AGENTS.md)）。
-- `crates/`（规划中）：
-  - `crates/ssh-config-core/`：无损 CST 解析器、块级编辑、Diff 生成、备份与原子写回、`ssh -G` 校验。
+- `crates/`：
+  - `crates/ssh-config-core/`：无损 CST 解析器、块级编辑、Diff 生成、备份与原子写回、`ssh -G` 校验与只读连接诊断。
   - `crates/ssh-agent-core/`：OpenAI 兼容流式客户端、Tool Calling 编排、Agent Skills 加载与检索。
   - `crates/tui-app/`：基于 NSH (`--template rust`) 的 TUI 应用层。
-- `skills/`（规划中）：从 `man ssh_config` 蒸馏的 Agent Skills（Markdown 格式，编译期或运行期加载）。
+- `skills/`：从 `man ssh_config` 蒸馏的 Agent Skills（Markdown 格式，编译期嵌入）。
+- `scripts/`：本地运维与发版脚本（如 `scripts/release.sh`）。
+
+## 发版规范（Local Release Only）
+
+- 本仓库**不使用 GitHub Actions / 云端 CI 发版**；所有新版本发布均在本地通过 `./scripts/release.sh <version>` 执行：
+  1. 确保工作区干净（`git status --porcelain` 为空），且本地已登录 `gh` CLI。
+  2. 脚本自动更新 `Cargo.toml` 版本号、运行 `cargo test --workspace` 全量测试、本地多核 ThinLTO 编译 `cargo build --release -p sshship`、打包 `tar.gz` 并计算 `sha256`、更新 `Formula/sshship.rb`。
+  3. 自动提交 `Cargo.toml` / `Cargo.lock` / `Formula/sshship.rb`、创建 `v<version>` tag、推送 `main` 与 tag，并通过 `gh release create` 上传发布产物。
 
 ## 外部参考
 
