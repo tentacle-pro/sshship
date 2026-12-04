@@ -1,12 +1,12 @@
 class Sshship < Formula
   desc "Local-first AI-assisted ~/.ssh/config TUI manager and launcher in pure Rust"
   homepage "https://github.com/tentacle-pro/sshship"
-  version "0.1.5"
+  version "0.1.6"
   license "Apache-2.0"
 
   on_arm do
-    url "https://github.com/tentacle-pro/sshship/releases/download/v0.1.5/sshship-v0.1.5-aarch64-apple-darwin.tar.gz"
-    sha256 "0a0685021942d0e0870a848128328da890e8c0ea53d1c91f1ab8d9b02a894ec4"
+    url "https://github.com/tentacle-pro/sshship/releases/download/v0.1.6/sshship-v0.1.6-aarch64-apple-darwin.tar.gz"
+    sha256 "4f6ce7e14907683a37524d8628eb8aa798755ae2740b2e0727b8b60113f2c90d"
   end
 
   head do
