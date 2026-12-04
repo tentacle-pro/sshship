@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 pub mod cst;
+pub mod diagnose;
 pub mod diff;
 pub mod edit;
 pub mod jump;
@@ -19,6 +20,11 @@ pub use bootstrap::{
 pub use cst::{
     Block, ConfigDocument, DirectiveLine, HostBlock, HostSummary, LineItem, MAX_HOST_NOTE_CHARS,
     MatchBlock, NOTE_COMMENT_PREFIX, truncate_host_note,
+};
+pub use diagnose::{
+    ConnectionDiagnosis, IdentityFileCheck, ProbeResult, diagnose_host_connection,
+    diagnose_host_connection_str, diagnose_host_connection_with_options,
+    extract_handshake_key_lines,
 };
 pub use diff::unified_diff;
 pub use edit::{AuditWarning, DirectiveSpec, EditError, is_multi_value_directive};
@@ -508,5 +514,145 @@ Host key-host
             doc.explicit_identity_files("key-host"),
             vec!["~/.config/sshship/keys/id_key_host"]
         );
+    }
+
+    #[test]
+    fn extract_handshake_key_lines_filters_and_truncates() {
+        let noisy = "\
+debug1: Reading configuration data /tmp/cfg
+debug1: /tmp/cfg line 1: Applying options for demo
+debug2: load_server_config: filename /etc/ssh/ssh_config
+debug1: Connecting to 10.0.0.1 [10.0.0.1] port 22.
+debug1: Connection established.
+debug1: identity file /tmp/id_ed25519 type 3
+debug1: Authentications that can continue: publickey,password
+debug1: Authentications that can continue: publickey,password
+debug1: Next authentication method: publickey
+debug1: Offering public key: /tmp/id_ed25519 ED25519 SHA256:abc
+debug2: we sent a publickey packet, wait for reply
+debug1: No more authentication methods to try.
+root@10.0.0.1: Permission denied (publickey,password).
+";
+        let lines = extract_handshake_key_lines(noisy);
+        assert!(!lines.iter().any(|l| l.contains("Reading configuration data")));
+        assert!(!lines.iter().any(|l| l.contains("we sent a publickey packet")));
+        assert!(lines.iter().any(|l| l.contains("Connecting to 10.0.0.1")));
+        assert!(lines.iter().any(|l| l.contains("Authentications that can continue: publickey,password")));
+        assert!(lines.iter().any(|l| l.contains("Permission denied (publickey,password).")));
+        // Consecutive duplicate `Authentications that can continue` should be collapsed
+        let auth_count = lines
+            .iter()
+            .filter(|l| l.contains("Authentications that can continue"))
+            .count();
+        assert_eq!(auth_count, 1);
+
+        let long_err = format!("Permission denied: {}", "x".repeat(300));
+        let clipped = extract_handshake_key_lines(&long_err);
+        assert_eq!(clipped.len(), 1);
+        assert!(clipped[0].ends_with("..."));
+        assert!(clipped[0].chars().count() <= 203);
+    }
+
+    #[test]
+    fn diagnose_host_connection_inspects_effective_config_keys_perms_and_jumps() {
+        let base = std::env::temp_dir().join(format!("sshship-diag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let good_key = base.join("id_good");
+        let loose_key = base.join("id_loose");
+        let missing_key = base.join("id_missing");
+        std::fs::write(&good_key, "GOOD-KEY").unwrap();
+        std::fs::write(&loose_key, "LOOSE-KEY").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&good_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&loose_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let cfg_path = base.join("config");
+        let cfg = format!(
+            "\
+Host good-host
+  HostName 10.0.0.10
+  User deploy
+  Port 2222
+  IdentitiesOnly yes
+  IdentityFile {}
+  IdentityFile {}
+  IdentityFile {}
+  ProxyJump missing-bastion
+
+Host loop-a
+  HostName 10.0.0.11
+  ProxyJump loop-b
+
+Host loop-b
+  HostName 10.0.0.12
+  ProxyJump loop-a
+",
+            good_key.display(),
+            loose_key.display(),
+            missing_key.display()
+        );
+        std::fs::write(&cfg_path, &cfg).unwrap();
+
+        let broken_cfg_path = base.join("broken_config");
+        std::fs::write(
+            &broken_cfg_path,
+            "Host broken-host\n  NotARealSshOption yes\n",
+        )
+        .unwrap();
+
+        // 1. Valid host with mixed key perms + missing ProxyJump hop
+        let diag = diagnose_host_connection_with_options(&cfg_path, "good-host", false);
+        assert!(diag.config_exists);
+        assert!(diag.config_syntax_ok, "unexpected config_error: {:?}", diag.config_error);
+        assert_eq!(diag.hostname.as_deref(), Some("10.0.0.10"));
+        assert_eq!(diag.user.as_deref(), Some("deploy"));
+        assert_eq!(diag.port.as_deref(), Some("2222"));
+        assert_eq!(diag.identities_only.as_deref(), Some("yes"));
+        assert_eq!(diag.keychain_account.as_deref(), Some("deploy@10.0.0.10:2222"));
+        assert_eq!(diag.jump_chain.missing_hops, vec!["missing-bastion"]);
+        assert_eq!(diag.explicit_identity_files.len(), 3);
+        assert!(diag.explicit_identity_files[0].exists);
+        assert!(diag.explicit_identity_files[0].permissions_ok);
+        #[cfg(unix)]
+        {
+            assert_eq!(diag.explicit_identity_files[0].mode_octal.as_deref(), Some("0600"));
+            assert!(diag.explicit_identity_files[1].exists);
+            assert!(!diag.explicit_identity_files[1].permissions_ok);
+            assert_eq!(diag.explicit_identity_files[1].mode_octal.as_deref(), Some("0644"));
+        }
+        assert!(!diag.explicit_identity_files[2].exists);
+        assert!(!diag.explicit_identity_files[2].permissions_ok);
+        assert!(!diag.probe.attempted);
+
+        // 2. Cyclic ProxyJump skips live probe cleanly even when run_probe = true
+        let cyclic = diagnose_host_connection(&cfg_path, "loop-a");
+        assert!(cyclic.jump_chain.cycle_error.is_some());
+        assert!(!cyclic.probe.attempted);
+        assert!(
+            cyclic
+                .probe
+                .skipped_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("cycle")
+        );
+
+        // 3. Broken syntax skips live probe cleanly
+        let broken = diagnose_host_connection(&broken_cfg_path, "broken-host");
+        assert!(!broken.config_syntax_ok);
+        assert!(!broken.probe.attempted);
+
+        // 4. Flag-injection alias is rejected safely
+        let bad_alias = diagnose_host_connection(&cfg_path, "-oProxyCommand=evil");
+        assert!(!bad_alias.config_syntax_ok);
+        assert!(!bad_alias.probe.attempted);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

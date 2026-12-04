@@ -57,6 +57,7 @@ pub enum WorkerCmd {
     ReloadConfig,
     CheckConfig,
     QueryHostAuth(String),
+    RecordRuntimeEvent(String),
     #[allow(dead_code)]
     RollbackLatest,
 }
@@ -96,6 +97,10 @@ pub enum WorkerEvent {
         hosts: Vec<HostSummary>,
         raw_content: String,
         backup_note: String,
+    },
+    DiagnosableError {
+        message: String,
+        alias: Option<String>,
     },
     Error(String),
 }
@@ -267,11 +272,17 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                             let _ = evt_tx.send(WorkerEvent::SuccessLog(ok_msg));
                         }
                         Err(e) => {
+                            session.record_runtime_event(&format!(
+                                "sync_terminfo failed for `{alias}`: {e}"
+                            ));
                             let err_msg = match current_lang() {
                                 Lang::Zh => format!("同步 Terminfo 到 `{alias}` 失败: {e}"),
                                 Lang::En => format!("Failed to sync Terminfo to `{alias}`: {e}"),
                             };
-                            let _ = evt_tx.send(WorkerEvent::Error(err_msg));
+                            let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                                message: err_msg,
+                                alias: Some(alias),
+                            });
                         }
                     }
                 }
@@ -385,18 +396,30 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     if report.syntax_ok {
                         let _ = evt_tx.send(WorkerEvent::SystemLog(summary));
                     } else {
-                        let _ = evt_tx.send(WorkerEvent::Error(summary));
+                        session.record_runtime_event(&format!(
+                            "check_config syntax failed: {}",
+                            report.syntax_error.as_deref().unwrap_or("unknown")
+                        ));
+                        let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                            message: summary,
+                            alias: None,
+                        });
                     }
                 }
                 Err(e) => {
-                    let _ = evt_tx.send(WorkerEvent::Error(format!(
-                        "{}: {e}",
-                        t("Failed to run config check", "执行全量配置检查失败")
-                    )));
+                    session.record_runtime_event(&format!("check_config failed: {e}"));
+                    let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                        message: format!(
+                            "{}: {e}",
+                            t("Failed to run config check", "执行全量配置检查失败")
+                        ),
+                        alias: None,
+                    });
                 }
             }
             WorkerCmd::SendMessage(text) => {
                 if session.client_mut().config().model.is_empty() {
+                    let _ = evt_tx.send(WorkerEvent::Busy(false));
                     let _ = evt_tx.send(WorkerEvent::Error(
                         t(
                             "No local model connected: press Ctrl+P to configure Base URL / API Key.",
@@ -542,6 +565,9 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     explicit_key,
                     explicit_key_exists,
                 }));
+            }
+            WorkerCmd::RecordRuntimeEvent(summary) => {
+                session.record_runtime_event(&summary);
             }
             WorkerCmd::RollbackLatest => match list_backups(&opts.backup_dir) {
                 Ok(backups) if !backups.is_empty() => {
@@ -742,11 +768,18 @@ fn run_host_bootstrap(
                 }
             }
             Err(e) => {
+                session.record_runtime_event(&format!(
+                    "keychain write failed for `{}` ({account}): {e}",
+                    req.alias
+                ));
                 let msg = match current_lang() {
                     Lang::Zh => format!("写入钥匙串失败: {e}"),
                     Lang::En => format!("Failed to save to Keychain: {e}"),
                 };
-                let _ = evt_tx.send(WorkerEvent::Error(msg));
+                let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                    message: msg,
+                    alias: Some(req.alias.clone()),
+                });
                 return;
             }
         }
@@ -796,6 +829,10 @@ fn run_host_bootstrap(
                                 ));
                             }
                             Err(e) => {
+                                session.record_runtime_event(&format!(
+                                    "ssh-copy-id failed for `{}` ({}@{}:{}): {e}",
+                                    req.alias, req.user, req.hostname, port
+                                ));
                                 let msg = match current_lang() {
                                     Lang::Zh => format!(
                                         "ssh-copy-id 失败（未写入未部署的 IdentityFile，请检查密码或服务器是否开启密码登录）: {e}"
@@ -804,7 +841,10 @@ fn run_host_bootstrap(
                                         "ssh-copy-id failed (skipped writing undeployed IdentityFile; check password or server PasswordAuthentication): {e}"
                                     ),
                                 };
-                                let _ = evt_tx.send(WorkerEvent::Error(msg));
+                                let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                                    message: msg,
+                                    alias: Some(req.alias.clone()),
+                                });
                             }
                         }
                     }
@@ -824,11 +864,18 @@ fn run_host_bootstrap(
                 }
             }
             Err(e) => {
+                session.record_runtime_event(&format!(
+                    "ssh-keygen failed for `{}`: {e}",
+                    req.alias
+                ));
                 let msg = match current_lang() {
                     Lang::Zh => format!("生成独立密钥失败: {e}"),
                     Lang::En => format!("Failed to generate ed25519 key: {e}"),
                 };
-                let _ = evt_tx.send(WorkerEvent::Error(msg));
+                let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                    message: msg,
+                    alias: Some(req.alias.clone()),
+                });
                 if temp_keychain_stored {
                     let _ = delete_password(&account);
                 }
@@ -862,11 +909,18 @@ fn run_host_bootstrap(
     directives.push(DirectiveSpec::new("StrictHostKeyChecking", "accept-new"));
 
     if let Err(e) = doc.upsert_host(req.alias.trim(), &directives) {
+        session.record_runtime_event(&format!(
+            "bootstrap upsert_host failed for `{}`: {e}",
+            req.alias
+        ));
         let msg = match current_lang() {
             Lang::Zh => format!("构建 Host 配置失败: {e}"),
             Lang::En => format!("Failed to build host block: {e}"),
         };
-        let _ = evt_tx.send(WorkerEvent::Error(msg));
+        let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+            message: msg,
+            alias: Some(req.alias.clone()),
+        });
         return;
     }
     if !req.note.trim().is_empty() {
@@ -877,6 +931,15 @@ fn run_host_bootstrap(
     match write_config_safely(&opts.config_path, &opts.backup_dir, &next_content, req.alias.trim()) {
         Ok(receipt) => {
             session.sync_config_content(next_content.clone());
+            session.record_runtime_event(&format!(
+                "bootstrap updated host `{}` ({}@{}:{}, setup_key={}, save_keychain={})",
+                req.alias.trim(),
+                req.user.trim(),
+                req.hostname.trim(),
+                port,
+                req.setup_ed25519_key,
+                req.save_to_keychain
+            ));
             let app_cfg_dir = opts
                 .app_config_path
                 .parent()
@@ -915,21 +978,35 @@ fn run_host_bootstrap(
                         let _ = evt_tx.send(WorkerEvent::SuccessLog(tmsg));
                     }
                     Err(e) => {
+                        session.record_runtime_event(&format!(
+                            "sync_terminfo failed for `{}`: {e}",
+                            req.alias.trim()
+                        ));
                         let tmsg = match current_lang() {
                             Lang::Zh => format!("Terminfo 同步未成功（不影响 SSH 连接）: {e}"),
                             Lang::En => format!("Terminfo sync skipped/failed (SSH still works): {e}"),
                         };
-                        let _ = evt_tx.send(WorkerEvent::Error(tmsg));
+                        let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                            message: tmsg,
+                            alias: Some(req.alias.clone()),
+                        });
                     }
                 }
             }
         }
         Err(e) => {
+            session.record_runtime_event(&format!(
+                "write_config_safely failed for `{}`: {e}",
+                req.alias.trim()
+            ));
             let msg = match current_lang() {
                 Lang::Zh => format!("写入配置失败: {e}"),
                 Lang::En => format!("Failed to write config: {e}"),
             };
-            let _ = evt_tx.send(WorkerEvent::Error(msg));
+            let _ = evt_tx.send(WorkerEvent::DiagnosableError {
+                message: msg,
+                alias: Some(req.alias),
+            });
         }
     }
 }

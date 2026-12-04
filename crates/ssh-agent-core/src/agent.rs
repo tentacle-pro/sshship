@@ -1,5 +1,6 @@
 //! Stateful local Agent session with parallel Tool Calling loop and proposal confirmation.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use ssh_config_core::{
@@ -11,10 +12,12 @@ use thiserror::Error;
 use crate::client::{ChatMessage, ClientError, OpenAiClient};
 use crate::skills::build_system_prompt;
 use crate::tools::{
-    BootstrapPrefill, ChangeProposal, execute_tool_with_pending_keys, tool_definitions,
+    BootstrapPrefill, ChangeProposal, execute_tool_with_context, tool_definitions,
 };
 
 const MAX_TOOL_ROUNDS: usize = 6;
+const MAX_RUNTIME_EVENTS: usize = 8;
+const MAX_RUNTIME_EVENT_CHARS: usize = 300;
 
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -59,6 +62,7 @@ pub struct AgentSession {
     current_content: String,
     messages: Vec<ChatMessage>,
     pending_proposal: Option<ChangeProposal>,
+    pending_runtime_events: VecDeque<String>,
 }
 
 impl AgentSession {
@@ -69,6 +73,7 @@ impl AgentSession {
             current_content,
             messages: vec![ChatMessage::system(build_system_prompt())],
             pending_proposal: None,
+            pending_runtime_events: VecDeque::new(),
         }
     }
 
@@ -84,6 +89,38 @@ impl AgentSession {
         self.current_content = latest_content;
     }
 
+    /// Record a compact runtime event (error, bootstrap change, ssh exit) to be folded
+    /// into the next user turn so local models maintain continuity without breaking chat role alternation.
+    pub fn record_runtime_event(&mut self, summary: &str) {
+        let collapsed: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clipped = clip_event_chars(trimmed, MAX_RUNTIME_EVENT_CHARS);
+        self.pending_runtime_events.push_back(clipped);
+        while self.pending_runtime_events.len() > MAX_RUNTIME_EVENTS {
+            self.pending_runtime_events.pop_front();
+        }
+    }
+
+    /// Inspect currently queued runtime events (primarily for diagnostics and tests).
+    pub fn pending_runtime_events(&self) -> Vec<String> {
+        self.pending_runtime_events.iter().cloned().collect()
+    }
+
+    /// Drain queued runtime events and prepend them as a compact context block to `user_input`.
+    pub fn compose_user_message_with_events(&mut self, user_input: String) -> String {
+        if self.pending_runtime_events.is_empty() {
+            return user_input;
+        }
+        let mut lines = Vec::with_capacity(self.pending_runtime_events.len());
+        while let Some(ev) = self.pending_runtime_events.pop_front() {
+            lines.push(format!("- {ev}"));
+        }
+        format!("[近期运行日志]\n{}\n\n{user_input}", lines.join("\n"))
+    }
+
     /// Send a user message and run the tool-calling loop until the model returns a final reply.
     pub async fn send_user_message<F>(
         &mut self,
@@ -93,7 +130,8 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent),
     {
-        self.messages.push(ChatMessage::user(user_input));
+        let composed = self.compose_user_message_with_events(user_input.into());
+        self.messages.push(ChatMessage::user(composed));
         let tools = tool_definitions();
 
         for _round in 0..MAX_TOOL_ROUNDS {
@@ -134,10 +172,11 @@ impl AgentSession {
                     })
                     .unwrap_or_default();
 
-                let exec = execute_tool_with_pending_keys(
+                let exec = execute_tool_with_context(
                     &call.function.name,
                     &call.function.arguments,
                     working_base,
+                    Some(self.config_path.as_path()),
                     &pending_key_paths,
                 );
                 on_event(AgentEvent::ToolResult {
@@ -214,10 +253,18 @@ impl AgentSession {
     /// Discard the pending proposal when the user rejects it.
     pub fn reject_proposal(&mut self) {
         if self.pending_proposal.take().is_some() {
-            self.messages.push(ChatMessage::user(
-                "[系统通知] 用户已拒绝上述变更提案，未修改磁盘文件。",
-            ));
+            self.record_runtime_event("用户已拒绝上述变更提案，未修改磁盘文件。");
         }
+    }
+}
+
+fn clip_event_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
     }
 }
 

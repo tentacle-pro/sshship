@@ -1,11 +1,12 @@
 //! Structured OpenAI Tool definitions and safe tool executor (read-only + proposal-only).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ssh_config_core::{
-    AuditWarning, ConfigDocument, DirectiveSpec, expand_tilde, sshship_keys_dir, to_tilde_path,
+    AuditWarning, ConfigDocument, DirectiveSpec, diagnose_host_connection,
+    diagnose_host_connection_str, expand_tilde, sshship_keys_dir, to_tilde_path,
     truncate_host_note, unified_diff, validate_config_str, validate_managed_key_name,
 };
 
@@ -118,6 +119,20 @@ pub fn tool_definitions() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "alias": { "type": "string" }
+                    },
+                    "required": ["alias"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "diagnose_host_connection",
+                "description": "对指定 Host 执行只读非交互连接诊断：汇总 ssh -G 生效配置、显式 IdentityFile 存在性与权限(0600)、macOS 钥匙串密码存在状态(布尔值，绝不回传明文)、ProxyJump 跳板链与回环检测，以及受控 ssh -v BatchMode 握手关键日志。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "alias": { "type": "string", "description": "要诊断的主机别名" }
                     },
                     "required": ["alias"]
                 }
@@ -249,7 +264,7 @@ pub fn tool_definitions() -> Vec<Value> {
 
 /// Execute a tool call against `current_content` (and optional existing proposal base).
 pub fn execute_tool(name: &str, raw_args: &str, base_content: &str) -> ToolExecution {
-    execute_tool_with_pending_keys(name, raw_args, base_content, &[])
+    execute_tool_with_context(name, raw_args, base_content, None, &[])
 }
 
 /// Execute a tool call with awareness of pending managed key import destinations so
@@ -258,6 +273,17 @@ pub fn execute_tool_with_pending_keys(
     name: &str,
     raw_args: &str,
     base_content: &str,
+    pending_key_paths: &[PathBuf],
+) -> ToolExecution {
+    execute_tool_with_context(name, raw_args, base_content, None, pending_key_paths)
+}
+
+/// Execute a tool call with optional on-disk `config_path` context and pending key import paths.
+pub fn execute_tool_with_context(
+    name: &str,
+    raw_args: &str,
+    base_content: &str,
+    config_path: Option<&Path>,
     pending_key_paths: &[PathBuf],
 ) -> ToolExecution {
     let args: Value = match serde_json::from_str(if raw_args.trim().is_empty() {
@@ -333,6 +359,21 @@ pub fn execute_tool_with_pending_keys(
                 }
                 Err(e) => err_exec(format!("ssh -G 执行失败: {e}")),
             }
+        }
+        "diagnose_host_connection" => {
+            let Some(alias) = args
+                .get("alias")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return err_exec("缺少参数 `alias`");
+            };
+            let diagnosis = match config_path {
+                Some(path) if path.exists() => diagnose_host_connection(path, alias),
+                _ => diagnose_host_connection_str(base_content, alias, true),
+            };
+            ok_exec(serde_json::to_string_pretty(&diagnosis).unwrap_or_default())
         }
         "propose_upsert_host" => {
             let Some(alias) = args.get("alias").and_then(Value::as_str) else {

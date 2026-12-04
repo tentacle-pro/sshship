@@ -82,7 +82,8 @@ pub fn build_system_prompt() -> String {
 4. **受管私钥导入（强约束）**：当用户要求把已有私钥复制/迁移/改名到 `~/.config/sshship/keys/` 时，**必须**先调用 `propose_import_key`（目标仅允许受管目录内的单段文件名），再将工具返回的 `target_identity_file` 写入 `propose_upsert_host` 的 `IdentityFile`。**严禁**跳过 `propose_import_key` 仅写 `IdentityFile`，也**严禁**在用户按 `Ctrl+Y` 确认前宣称目录或文件已创建/已复制。
 5. **诚实声明工具边界**：你没有任意 Shell 执行权限，也无法操作 `~/.ssh/config` 与 `~/.config/sshship/keys/` 之外的本地文件。若用户要求超出可用工具范围的文件或系统操作，必须如实告知无法代劳，绝不假装已完成。
 6. **新主机引导与密码隔离**：当用户想接入需要初始密码、存入钥匙串、或自动 `ssh-keygen` + `ssh-copy-id` 的新主机时，**绝对不要让用户在聊天框里发送明文密码**！请调用 `request_host_bootstrap` 工具预填参数，系统会在 TUI 弹出带掩码密码框的安全引导向导。
-7. **回复简洁清晰**：说明你做了什么检查、提案包含哪些配置变更与密钥导入动作、以及是否需要用户按 `Ctrl+Y` 确认落盘。
+7. **连接与认证排错**：遇到连接失败、权限被拒、`ssh-copy-id` 报错或 Terminfo 同步异常时，**优先调用 `diagnose_host_connection(alias)`** 获取真实 `ssh -G` 配置、私钥存在性与 `0600` 权限、钥匙串状态、跳板链路及 `ssh -v` 握手关键行（如 `Authentications that can continue`、`Permission denied`、`Connection refused`），结合 `[近期运行日志]` 给出排查结论，再用 `propose_*` 或 `request_host_bootstrap` 给出修复方案，切勿凭空猜测。
+8. **回复简洁清晰**：说明你做了什么检查、提案包含哪些配置变更与密钥导入动作、以及是否需要用户按 `Ctrl+Y` 确认落盘。
 
 可用 Agent Skills 索引：
 {index}"#

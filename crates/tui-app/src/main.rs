@@ -31,8 +31,8 @@ use ssh_config_core::{ASKPASS_ACCOUNT_ENV, AuthStrategy, get_password, resolve_a
 use crate::cli::{CliAction, help_text, parse_cli};
 use crate::i18n::{Lang, current_lang, set_current_lang};
 use crate::ui::{
-    SshshipApp, bridge, copy_to_system_clipboard, init_bridge, push_host_log, reset_exit_flags,
-    send_cmd,
+    SshshipApp, bridge, copy_to_system_clipboard, init_bridge, push_host_error, push_host_log,
+    reset_exit_flags, send_cmd,
 };
 use crate::worker::{WorkerCmd, spawn_worker};
 
@@ -327,28 +327,45 @@ fn main() -> ExitCode {
                 }
 
                 let status = cmd.status();
-                let note = match (status, current_lang()) {
-                    (Ok(s), Lang::Zh) if s.success() => {
-                        format!("🔌 SSH 会话 `{alias}` 已正常断开。")
-                    }
-                    (Ok(s), Lang::En) if s.success() => {
-                        format!("🔌 SSH session `{alias}` closed.")
-                    }
-                    (Ok(s), Lang::Zh) => format!(
-                        "⚠️ SSH 会话 `{alias}` 异常退出 (code: {:?})，可直接问 AI 排错。",
-                        s.code()
-                    ),
-                    (Ok(s), Lang::En) => format!(
-                        "⚠️ SSH session `{alias}` exited with code {:?}. Ask AI to troubleshoot.",
-                        s.code()
-                    ),
-                    (Err(e), Lang::Zh) => format!("❌ 启动 ssh 失败: {e}"),
-                    (Err(e), Lang::En) => format!("❌ Failed to launch ssh: {e}"),
-                };
                 if opts.exit_on_disconnect {
                     break;
                 }
-                push_host_log(note);
+                match status {
+                    Ok(s) if s.success() => {
+                        let note = match current_lang() {
+                            Lang::Zh => format!("🔌 SSH 会话 `{alias}` 已正常断开。"),
+                            Lang::En => format!("🔌 SSH session `{alias}` closed."),
+                        };
+                        push_host_log(note);
+                    }
+                    Ok(s) => {
+                        send_cmd(WorkerCmd::RecordRuntimeEvent(format!(
+                            "ssh session for `{alias}` exited abnormally (code: {:?})",
+                            s.code()
+                        )));
+                        let note = match current_lang() {
+                            Lang::Zh => format!(
+                                "⚠️ SSH 会话 `{alias}` 异常退出 (code: {:?})，可点击下方按钮让 AI 诊断。",
+                                s.code()
+                            ),
+                            Lang::En => format!(
+                                "⚠️ SSH session `{alias}` exited with code {:?}. Click below to let AI diagnose.",
+                                s.code()
+                            ),
+                        };
+                        push_host_error(note, Some(alias));
+                    }
+                    Err(e) => {
+                        send_cmd(WorkerCmd::RecordRuntimeEvent(format!(
+                            "failed to launch ssh for `{alias}`: {e}"
+                        )));
+                        let note = match current_lang() {
+                            Lang::Zh => format!("❌ 启动 ssh 失败: {e}"),
+                            Lang::En => format!("❌ Failed to launch ssh: {e}"),
+                        };
+                        push_host_error(note, Some(alias));
+                    }
+                }
                 // Return to sshship TUI preserving AI conversation & host state
             }
             None => break,

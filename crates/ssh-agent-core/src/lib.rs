@@ -13,7 +13,7 @@ pub use client::{
 pub use skills::{SKILLS, SkillEntry, build_system_prompt, get_skill, skill_names};
 pub use tools::{
     BootstrapPrefill, ChangeProposal, KeyImportProposal, ToolExecution, execute_tool,
-    execute_tool_with_pending_keys, tool_definitions,
+    execute_tool_with_context, execute_tool_with_pending_keys, tool_definitions,
 };
 
 #[cfg(test)]
@@ -235,5 +235,69 @@ mod tests {
         assert!(prop.after_content.contains("# sshship:note 鹿爪生产机 换行应去掉"));
         let hosts = ssh_config_core::ConfigDocument::parse(&prop.after_content).list_hosts();
         assert_eq!(hosts[0].note.as_deref(), Some("鹿爪生产机 换行应去掉"));
+    }
+
+    #[test]
+    fn diagnose_tool_is_registered_and_prompt_guides_diagnosis() {
+        let defs = tool_definitions();
+        assert!(
+            defs.iter()
+                .any(|d| d["function"]["name"] == "diagnose_host_connection"),
+            "diagnose_host_connection must be in tool_definitions"
+        );
+        let prompt = build_system_prompt();
+        assert!(prompt.contains("diagnose_host_connection"));
+        assert!(prompt.contains("Authentications that can continue"));
+    }
+
+    #[test]
+    fn diagnose_tool_executes_safely_on_cyclic_and_broken_configs() {
+        let cyclic_cfg = "\
+Host loop-a
+  HostName 10.0.0.1
+  ProxyJump loop-b
+
+Host loop-b
+  HostName 10.0.0.2
+  ProxyJump loop-a
+";
+        let args = serde_json::json!({ "alias": "loop-a" }).to_string();
+        let res = execute_tool_with_context("diagnose_host_connection", &args, cyclic_cfg, None, &[]);
+        assert!(res.ok, "unexpected error: {}", res.output);
+        let parsed: serde_json::Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(parsed["alias"], "loop-a");
+        assert!(parsed["jump_chain"]["cycle_error"].is_string());
+        assert_eq!(parsed["probe"]["attempted"], false);
+
+        let missing_alias = execute_tool_with_context("diagnose_host_connection", "{}", cyclic_cfg, None, &[]);
+        assert!(!missing_alias.ok);
+    }
+
+    #[test]
+    fn record_runtime_event_truncates_bounds_and_folds_into_next_user_turn() {
+        let client = OpenAiClient::new(LlmConfig::default()).unwrap();
+        let mut session = AgentSession::new(client, std::path::PathBuf::from("/tmp/nonexistent"), String::new());
+
+        for i in 0..10 {
+            let long = format!("event-{i}\n\t{}", "a".repeat(350));
+            session.record_runtime_event(&long);
+        }
+
+        let queued = session.pending_runtime_events();
+        assert_eq!(queued.len(), 8);
+        assert!(queued[0].starts_with("event-2 "));
+        assert!(queued[7].starts_with("event-9 "));
+        assert!(queued[7].ends_with("..."));
+        assert!(!queued[7].contains('\n'));
+        assert!(queued[7].chars().count() <= 303);
+
+        let composed = session.compose_user_message_with_events("请帮我排查".to_string());
+        assert!(composed.starts_with("[近期运行日志]\n- event-2 "));
+        assert!(composed.contains("请帮我排查"));
+        assert!(session.pending_runtime_events().is_empty());
+
+        // Without pending events, user message stays untouched
+        let plain = session.compose_user_message_with_events("hello".to_string());
+        assert_eq!(plain, "hello");
     }
 }
