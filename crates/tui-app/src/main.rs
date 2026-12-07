@@ -368,7 +368,71 @@ fn main() -> ExitCode {
                 }
                 // Return to sshship TUI preserving AI conversation & host state
             }
-            None => break,
+            None => {
+                let editor_target = bridge().pending_editor_target.lock().unwrap().take();
+                if let Some((path, line_no)) = editor_target {
+                    let editor_raw = std::env::var("EDITOR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "vim".to_string());
+                    let mut parts = editor_raw.split_whitespace();
+                    let bin = parts.next().unwrap_or("vim");
+                    let mut cmd = Command::new(bin);
+                    for extra in parts {
+                        cmd.arg(extra);
+                    }
+                    let base_name = std::path::Path::new(bin)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if matches!(base_name, "vim" | "nvim" | "vi" | "nano" | "hx" | "emacs") {
+                        cmd.arg(format!("+{line_no}"));
+                    }
+                    cmd.arg(&path);
+
+                    match cmd.status() {
+                        Ok(s) if s.success() => {
+                            send_cmd(WorkerCmd::ReloadConfig);
+                            let note = match current_lang() {
+                                Lang::Zh => format!(
+                                    "📝 已退出编辑器并重载配置：{}",
+                                    path.display()
+                                ),
+                                Lang::En => format!(
+                                    "📝 Editor closed; reloaded config: {}",
+                                    path.display()
+                                ),
+                            };
+                            push_host_log(note);
+                        }
+                        Ok(s) => {
+                            send_cmd(WorkerCmd::ReloadConfig);
+                            let note = match current_lang() {
+                                Lang::Zh => format!(
+                                    "⚠️ 编辑器非零退出 (code: {:?})，已重载配置：{}",
+                                    s.code(),
+                                    path.display()
+                                ),
+                                Lang::En => format!(
+                                    "⚠️ Editor exited with code {:?}; reloaded config: {}",
+                                    s.code(),
+                                    path.display()
+                                ),
+                            };
+                            push_host_log(note);
+                        }
+                        Err(e) => {
+                            let note = match current_lang() {
+                                Lang::Zh => format!("❌ 启动编辑器 `{bin}` 失败: {e}"),
+                                Lang::En => format!("❌ Failed to launch editor `{bin}`: {e}"),
+                            };
+                            push_host_log(note);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
         }
     }
 

@@ -84,6 +84,7 @@ pub struct AppBridge {
     pub esc_to_hosts_requested: AtomicBool,
     pub in_hosts_pane: AtomicBool,
     pub pending_ssh_alias: Mutex<Option<String>>,
+    pub pending_editor_target: Mutex<Option<(PathBuf, usize)>>,
     pub cmd_tx: Mutex<Option<Sender<WorkerCmd>>>,
     pub evt_rx: Mutex<Option<Receiver<WorkerEvent>>>,
     pub snapshot: Mutex<UiSnapshot>,
@@ -100,6 +101,7 @@ pub fn bridge() -> &'static AppBridge {
         esc_to_hosts_requested: AtomicBool::new(false),
         in_hosts_pane: AtomicBool::new(false),
         pending_ssh_alias: Mutex::new(None),
+        pending_editor_target: Mutex::new(None),
         cmd_tx: Mutex::new(None),
         evt_rx: Mutex::new(None),
         snapshot: Mutex::new(UiSnapshot {
@@ -147,6 +149,7 @@ pub fn init_bridge(
     b.esc_to_hosts_requested.store(false, Ordering::SeqCst);
     b.in_hosts_pane.store(false, Ordering::SeqCst);
     *b.pending_ssh_alias.lock().unwrap() = None;
+    *b.pending_editor_target.lock().unwrap() = None;
 
     let active_provider = providers
         .get(provider_idx)
@@ -239,6 +242,7 @@ pub fn reset_exit_flags() {
     let b = bridge();
     b.exit_requested.store(false, Ordering::SeqCst);
     *b.pending_ssh_alias.lock().unwrap() = None;
+    *b.pending_editor_target.lock().unwrap() = None;
 }
 
 pub fn send_cmd(cmd: WorkerCmd) {
@@ -370,6 +374,23 @@ fn format_entry_subtitle(entry: &ConfigEntry, lang: Lang) -> String {
             }
         }
     }
+}
+
+fn truncate_line(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn truncate_block_lines(raw: &str, max_chars: usize) -> String {
+    raw.lines()
+        .map(|l| truncate_line(l, max_chars))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn format_entry_badge(entry: &ConfigEntry) -> String {
@@ -847,6 +868,37 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
+    let open_selected_in_editor = move || {
+        if busy.get() {
+            notify_busy();
+            return;
+        }
+        let Some(entry) = current_selected_entry() else {
+            push_entry(
+                ChatEntryKind::System,
+                tr(
+                    lang.get(),
+                    "Select a host or rule on the left first.",
+                    "请先在左侧选择一个主机或规则。",
+                )
+                .to_string(),
+            );
+            return;
+        };
+        if !entry.source_path.is_file() {
+            let msg = match lang.get() {
+                Lang::Zh => format!("配置文件不存在：{}", entry.source_path.display()),
+                Lang::En => format!("Config file does not exist: {}", entry.source_path.display()),
+            };
+            push_entry(ChatEntryKind::Error, msg);
+            return;
+        }
+        save_snapshot();
+        *bridge().pending_editor_target.lock().unwrap() =
+            Some((entry.source_path, entry.line_number));
+        bridge().exit_requested.store(true, Ordering::SeqCst);
+    };
+
     let connect_selected = move || {
         let entry = current_selected_entry().or_else(|| {
             let q = filter_query.get();
@@ -1143,6 +1195,11 @@ pub fn SshshipApp() -> impl IntoElement {
             toggle_pin_selected();
         }
     });
+    on_key("v", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            open_selected_in_editor();
+        }
+    });
     on_key("enter", move |_| {
         if active_pane.get() == ActivePane::Hosts {
             connect_selected();
@@ -1269,10 +1326,11 @@ pub fn SshshipApp() -> impl IntoElement {
                 .flex_1()
                 .flex_row()
                 .child(
-                    // Left pane: content-fitted (min 20 cols = 160px), never wraps, bottom kept clean
+                    // Left pane: bounded width (20..33 cols) so long labels never crush the Chat pane
                     view()
                         .flex_shrink_0()
                         .min_w(px(160.0))
+                        .max_w(px(264.0))
                         .flex_col()
                         .border_r_1()
                         .border_color(move || {
@@ -1435,7 +1493,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                             } else {
                                                                 ""
                                                             };
-                                                            match e.kind {
+                                                            let title = match e.kind {
                                                                 EntryKind::Host => {
                                                                     let tags_suffix = if e
                                                                         .tags
@@ -1465,7 +1523,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                         e.label
                                                                     )
                                                                 }
-                                                            }
+                                                            };
+                                                            truncate_line(&title, 28)
                                                         })
                                                         .whitespace_nowrap()
                                                         .text_color(move || {
@@ -1497,9 +1556,12 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     })
                                                     .child(
                                                         text(move || {
-                                                            format_entry_subtitle(
-                                                                &item.get(),
-                                                                lang.get(),
+                                                            truncate_line(
+                                                                &format_entry_subtitle(
+                                                                    &item.get(),
+                                                                    lang.get(),
+                                                                ),
+                                                                30,
                                                             )
                                                         })
                                                         .whitespace_nowrap()
@@ -1553,9 +1615,10 @@ pub fn SshshipApp() -> impl IntoElement {
                         ),
                 )
                 .child(
-                    // Right pane: top split Settings/Bootstrap form (when active) + always-visible Chat/Log timeline + Diff + Multiline Input
+                    // Center pane: Chat/Forms (always gets >= 30 cols and grows)
                     view()
                         .flex_1()
+                        .min_w(px(240.0))
                         .flex_col()
                         .p_1()
                         .gap_1()
@@ -3112,10 +3175,11 @@ pub fn SshshipApp() -> impl IntoElement {
                         ),
                 )
                 .child(
-                    // Right pane: Host Config Inspector (content-fitted, never wraps) + Actions
+                    // Right pane: Host Config Inspector (bounded width + truncated lines so Chat never gets crushed)
                     view()
                         .flex_shrink_0()
-                        .min_w(px(208.0))
+                        .min_w(px(224.0))
+                        .max_w(px(360.0))
                         .flex_col()
                         .border_l_1()
                         .border_color(move || theme().border)
@@ -3129,7 +3193,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                     } else {
                                         String::new()
                                     };
-                                    match entry.kind {
+                                    let raw_hdr = match entry.kind {
                                         EntryKind::Host => {
                                             let tags_str = if entry.tags.is_empty() {
                                                 String::new()
@@ -3147,7 +3211,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                         EntryKind::MatchRule => {
                                             format!("MATCH · {}{inc_tag}", entry.label)
                                         }
-                                    }
+                                    };
+                                    truncate_line(&raw_hdr, 40)
                                 }
                                 None => tr(
                                     lang.get(),
@@ -3184,8 +3249,10 @@ pub fn SshshipApp() -> impl IntoElement {
                                             );
                                         };
                                         let rv = resolved_view.get();
-                                        let source_hdr =
-                                            format!("@ {}:{}", entry.source_label, entry.line_number);
+                                        let source_hdr = truncate_line(
+                                            &format!("@ {}:{}", entry.source_label, entry.line_number),
+                                            42,
+                                        );
                                         let mut panel = view()
                                             .flex_col()
                                             .gap_1()
@@ -3194,7 +3261,10 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     .whitespace_nowrap()
                                                     .text_color(move || theme().muted_foreground),
                                             )
-                                            .child(text(entry.raw_block.clone()).whitespace_nowrap());
+                                            .child(
+                                                text(truncate_block_lines(&entry.raw_block, 42))
+                                                    .whitespace_nowrap(),
+                                            );
 
                                         if entry.kind == EntryKind::Host {
                                             let overlays = rv.matched_blocks_for_host(&entry.label);
@@ -3266,7 +3336,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 panel = panel.child(
                                                     view().flex_col().pt_1().children(
                                                         ov_rows.into_iter().map(|(line, tone)| {
-                                                            text(line)
+                                                            text(truncate_line(&line, 42))
                                                                 .whitespace_nowrap()
                                                                 .text_color(move || match tone {
                                                                     2 => theme().primary,
@@ -3330,7 +3400,7 @@ pub fn SshshipApp() -> impl IntoElement {
                                             panel = panel.child(
                                                 view().flex_col().pt_1().children(
                                                     rows.into_iter().map(|(line, tone)| {
-                                                        text(line)
+                                                        text(truncate_line(&line, 42))
                                                             .whitespace_nowrap()
                                                             .text_color(move || match tone {
                                                                 2 => theme().primary,
@@ -3581,30 +3651,45 @@ pub fn SshshipApp() -> impl IntoElement {
                                 })),
                         )
                         .child(when(
+                            move || current_selected_entry().is_some(),
                             move || {
-                                current_selected_entry()
-                                    .is_some_and(|e| e.kind == EntryKind::Host)
-                            },
-                            move || {
+                                let is_host = current_selected_entry()
+                                    .is_some_and(|e| e.kind == EntryKind::Host);
                                 view()
                                     .border_t_1()
                                     .border_color(move || theme().border)
                                     .pt_1()
                                     .flex_row()
                                     .gap_1()
+                                    .child(when(
+                                        move || is_host,
+                                        move || {
+                                            view()
+                                                .px_1()
+                                                .bg(move || theme().secondary)
+                                                .text_color(move || theme().secondary_foreground)
+                                                .on_press(sync_terminfo_selected)
+                                                .child(
+                                                    text(move || {
+                                                        tr(
+                                                            lang.get(),
+                                                            "[Sync Terminfo]",
+                                                            "[同步 Terminfo]",
+                                                        )
+                                                    })
+                                                    .whitespace_nowrap(),
+                                                )
+                                        },
+                                    ))
                                     .child(
                                         view()
                                             .px_1()
                                             .bg(move || theme().secondary)
                                             .text_color(move || theme().secondary_foreground)
-                                            .on_press(sync_terminfo_selected)
+                                            .on_press(open_selected_in_editor)
                                             .child(
                                                 text(move || {
-                                                    tr(
-                                                        lang.get(),
-                                                        "[Sync Terminfo]",
-                                                        "[同步 Terminfo]",
-                                                    )
+                                                    tr(lang.get(), "[✎ Vim v]", "[✎ Vim 编辑 v]")
                                                 })
                                                 .whitespace_nowrap(),
                                             ),
@@ -3626,26 +3711,26 @@ pub fn SshshipApp() -> impl IntoElement {
                         (cur_lang, ActivePane::Hosts) => match current_selected_entry() {
                             Some(e) if e.kind.is_rule() => match cur_lang {
                                 Lang::Zh => {
-                                    "RULE · j/k 选择 · / 搜索 · p Pin 给 AI · n 新建主机 · Tab 切对话"
+                                    "RULE · j/k 选择 · / 搜索 · p Pin · v Vim · n 新建 · Tab 切对话"
                                 }
                                 Lang::En => {
-                                    "RULE · j/k select · / search · p pin to AI · n new host · Tab chat"
+                                    "RULE · j/k select · / search · p pin · v vim · n new · Tab chat"
                                 }
                             },
                             Some(e) if e.is_included => match cur_lang {
                                 Lang::Zh => {
-                                    "HOSTS (Include) · j/k 选择 · / 搜索 · Enter 直连 · p Pin · n 新建 · Tab 切对话"
+                                    "HOSTS (Include) · j/k 选择 · / 搜索 · Enter 直连 · p Pin · v Vim · Tab 切对话"
                                 }
                                 Lang::En => {
-                                    "HOSTS (Included) · j/k select · / search · Enter ssh · p pin · n new · Tab chat"
+                                    "HOSTS (Included) · j/k select · / search · Enter ssh · p pin · v vim · Tab chat"
                                 }
                             },
                             _ => match cur_lang {
                                 Lang::Zh => {
-                                    "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · e 编辑 · p Pin · n 新建 · Tab 切对话"
+                                    "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · e 编辑 · v Vim · p Pin · Tab 切对话"
                                 }
                                 Lang::En => {
-                                    "HOSTS · j/k select · / search · Enter ssh · e edit · p pin · n new · Tab chat"
+                                    "HOSTS · j/k select · / search · Enter ssh · e edit · v vim · p pin · Tab chat"
                                 }
                             },
                         },

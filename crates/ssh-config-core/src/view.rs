@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bootstrap::expand_tilde;
+use crate::bootstrap::{expand_tilde, to_tilde_path};
 use crate::cst::{Block, ConfigDocument, HostBlock, LineItem, MatchBlock};
 use crate::edit::is_multi_value_directive;
 use crate::jump::{host_matches_patterns, wildcard_match};
@@ -726,7 +726,7 @@ fn format_source_label(file_path: &Path, root_dir: &Path, is_included: bool) -> 
     if let Ok(rel) = file_path.strip_prefix(root_dir) {
         return rel.display().to_string();
     }
-    file_path.display().to_string()
+    to_tilde_path(file_path)
 }
 
 fn split_include_patterns(raw: &str) -> Vec<String> {
