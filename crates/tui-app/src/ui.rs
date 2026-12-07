@@ -3481,7 +3481,7 @@ pub fn SshshipApp() -> impl IntoElement {
 
                                     view().flex_col().children(rows.into_iter().map(
                                         |(line, tone)| {
-                                            text(line).whitespace_nowrap().text_color(
+                                            text(line).text_color(
                                                 move || match tone {
                                                     2 => theme().destructive,
                                                     1 => theme().primary,
