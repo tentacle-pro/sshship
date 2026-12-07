@@ -376,6 +376,30 @@ fn format_entry_subtitle(entry: &ConfigEntry, lang: Lang) -> String {
     }
 }
 
+fn checkbox_badge(checked: impl Fn() -> bool + 'static) -> impl IntoElement {
+    let checked = std::sync::Arc::new(checked);
+    let c1 = checked.clone();
+    let c2 = checked.clone();
+    let c3 = checked;
+    view()
+        .px_1()
+        .bg(move || {
+            if c1() {
+                theme().primary
+            } else {
+                theme().secondary
+            }
+        })
+        .text_color(move || {
+            if c2() {
+                theme().primary_foreground
+            } else {
+                theme().muted_foreground
+            }
+        })
+        .child(text(move || if c3() { "✓" } else { " " }))
+}
+
 fn truncate_line(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -1930,7 +1954,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                 m_item.get();
                                                                             let model_click =
                                                                                 model_id.clone();
+                                                                            let m_check = model_id.clone();
+                                                                            let m_fg = model_id.clone();
+                                                                            let m_text = model_id.clone();
                                                                             view()
+                                                                                .flex_row()
+                                                                                .gap_1()
+                                                                                .items_center()
                                                                                 .px_1()
                                                                                 .on_press(move || {
                                                                                     send_cmd(
@@ -1939,20 +1969,22 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                         ),
                                                                                     );
                                                                                 })
-                                                                                .child(text(
-                                                                                    move || {
-                                                                                        let m =
-                                                                                            m_item
-                                                                                                .get();
-                                                                                        let mark =
-                                                                                            if active_model.get() == m {
-                                                                                                "☑"
+                                                                                .child(checkbox_badge(move || {
+                                                                                    active_model.get() == m_check
+                                                                                }))
+                                                                                .child(
+                                                                                    text(m_text).text_color(
+                                                                                        move || {
+                                                                                            if active_model.get()
+                                                                                                == m_fg
+                                                                                            {
+                                                                                                theme().foreground
                                                                                             } else {
-                                                                                                "☐"
-                                                                                            };
-                                                                                        format!("  {mark} {m}")
-                                                                                    },
-                                                                                ))
+                                                                                                theme().muted_foreground
+                                                                                            }
+                                                                                        },
+                                                                                    ),
+                                                                                )
                                                                         },
                                                                     ),
                                                                 )
@@ -2382,81 +2414,108 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .flex_col()
                                             .gap_1()
                                             .pt_1()
-                                            .child(
-                                                view()
-                                                    .on_press(move || {
-                                                        boot_save_keychain
-                                                            .update(|v| *v = !*v);
-                                                    })
-                                                    .child(text(move || {
-                                                        let mark = if boot_save_keychain.get() {
-                                                            "☑"
-                                                        } else {
-                                                            "☐"
-                                                        };
-                                                        format!(
-                                                            "{mark} {}",
-                                                            tr(
-                                                                lang.get(),
-                                                                "Save password to macOS Keychain (sshship.ssh.password)",
-                                                                "密码存入 macOS 钥匙串 (sshship.ssh.password)"
-                                                            )
-                                                        )
-                                                    })),
-                                            )
-                                            .child(
-                                                view()
-                                                    .on_press(move || {
-                                                        boot_setup_key.update(|v| *v = !*v);
-                                                    })
-                                                    .child(text(move || {
-                                                        let mark = if boot_setup_key.get() {
-                                                            "☑"
-                                                        } else {
-                                                            "☐"
-                                                        };
-                                                        let alias = boot_alias.get();
-                                                        let suffix = if alias.trim().is_empty() {
-                                                            "<alias>"
-                                                        } else {
-                                                            alias.trim()
-                                                        };
-                                                        match lang.get() {
-                                                            Lang::Zh => format!(
-                                                                "{mark} 生成/复用独立 ed25519 密钥 (~/.config/sshship/keys/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
-                                                            ),
-                                                            Lang::En => format!(
-                                                                "{mark} Generate/reuse dedicated ed25519 key (~/.config/sshship/keys/id_ed25519_{suffix}) & ssh-copy-id"
-                                                            ),
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                view()
-                                                    .on_press(move || {
-                                                        boot_sync_terminfo
-                                                            .update(|v| *v = !*v);
-                                                    })
-                                                    .child(text(move || {
-                                                        let mark = if boot_sync_terminfo.get() {
-                                                            "☑"
-                                                        } else {
-                                                            "☐"
-                                                        };
-                                                        let term = std::env::var("TERM")
-                                                            .unwrap_or_else(|_| {
-                                                                "xterm-ghostty".to_string()
-                                                            });
-                                                        match lang.get() {
-                                                            Lang::Zh => format!(
-                                                                "{mark} 同步本地终端 Terminfo ({term}) 到远端 ~/.terminfo"
-                                                            ),
-                                                            Lang::En => format!(
-                                                                "{mark} Sync local Terminfo ({term}) to remote ~/.terminfo"
-                                                            ),
-                                                        }
-                                                    })),
-                                            ),
+                                             .child(
+                                                 view()
+                                                     .flex_row()
+                                                     .gap_1()
+                                                     .items_center()
+                                                     .on_press(move || {
+                                                         boot_save_keychain
+                                                             .update(|v| *v = !*v);
+                                                     })
+                                                     .child(checkbox_badge(move || {
+                                                         boot_save_keychain.get()
+                                                     }))
+                                                     .child(
+                                                         text(move || {
+                                                             tr(
+                                                                 lang.get(),
+                                                                 "Save password to macOS Keychain (sshship.ssh.password)",
+                                                                 "密码存入 macOS 钥匙串 (sshship.ssh.password)",
+                                                             )
+                                                         })
+                                                         .text_color(move || {
+                                                             if boot_save_keychain.get() {
+                                                                 theme().foreground
+                                                             } else {
+                                                                 theme().muted_foreground
+                                                             }
+                                                         }),
+                                                     ),
+                                             )
+                                             .child(
+                                                 view()
+                                                     .flex_row()
+                                                     .gap_1()
+                                                     .items_center()
+                                                     .on_press(move || {
+                                                         boot_setup_key.update(|v| *v = !*v);
+                                                     })
+                                                     .child(checkbox_badge(move || {
+                                                         boot_setup_key.get()
+                                                     }))
+                                                     .child(
+                                                         text(move || {
+                                                             let alias = boot_alias.get();
+                                                             let suffix = if alias.trim().is_empty() {
+                                                                 "<alias>"
+                                                             } else {
+                                                                 alias.trim()
+                                                             };
+                                                             match lang.get() {
+                                                                 Lang::Zh => format!(
+                                                                     "生成/复用独立 ed25519 密钥 (~/.config/sshship/keys/id_ed25519_{suffix}) 并 ssh-copy-id 部署公钥"
+                                                                 ),
+                                                                 Lang::En => format!(
+                                                                     "Generate/reuse dedicated ed25519 key (~/.config/sshship/keys/id_ed25519_{suffix}) & ssh-copy-id"
+                                                                 ),
+                                                             }
+                                                         })
+                                                         .text_color(move || {
+                                                             if boot_setup_key.get() {
+                                                                 theme().foreground
+                                                             } else {
+                                                                 theme().muted_foreground
+                                                             }
+                                                         }),
+                                                     ),
+                                             )
+                                             .child(
+                                                 view()
+                                                     .flex_row()
+                                                     .gap_1()
+                                                     .items_center()
+                                                     .on_press(move || {
+                                                         boot_sync_terminfo
+                                                             .update(|v| *v = !*v);
+                                                     })
+                                                     .child(checkbox_badge(move || {
+                                                         boot_sync_terminfo.get()
+                                                     }))
+                                                     .child(
+                                                         text(move || {
+                                                             let term = std::env::var("TERM")
+                                                                 .unwrap_or_else(|_| {
+                                                                     "xterm-ghostty".to_string()
+                                                                 });
+                                                             match lang.get() {
+                                                                 Lang::Zh => format!(
+                                                                     "同步本地终端 Terminfo ({term}) 到远端 ~/.terminfo"
+                                                                 ),
+                                                                 Lang::En => format!(
+                                                                     "Sync local Terminfo ({term}) to remote ~/.terminfo"
+                                                                 ),
+                                                             }
+                                                         })
+                                                         .text_color(move || {
+                                                             if boot_sync_terminfo.get() {
+                                                                 theme().foreground
+                                                             } else {
+                                                                 theme().muted_foreground
+                                                             }
+                                                         }),
+                                                     ),
+                                             ),
                                     )
                                     .child(
                                         view()
