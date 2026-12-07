@@ -1627,46 +1627,59 @@ pub fn SshshipApp() -> impl IntoElement {
                             move || {
                                 let cfg_path_str = app_config_label.clone();
                                 view()
-                                    .max_h(relative(0.6))
+                                    .max_h(relative(0.65))
                                     .flex_shrink_0()
                                     .flex_col()
-                                    .gap_1()
-                                    .p_1()
-                                    .border_b_1()
-                                    .border_color(move || theme().border)
+                                    .border_1()
+                                    .rounded_md()
+                                    .border_color(move || theme().primary)
+                                    .bg(move || theme().card)
                                     .child(
                                         view()
-                                            .flex_row()
-                                            .justify_between()
-                                            .child(
-                                                text(move || {
-                                                    tr(
-                                                        lang.get(),
-                                                        "⚙ OpenAI-Compatible Provider Settings",
-                                                        "⚙ OpenAI 兼容模型后端配置",
-                                                    )
-                                                })
-                                                .text_color(move || theme().primary),
-                                            )
+                                            .flex_1()
+                                            .flex_col()
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .bg(move || theme().card)
                                             .child(
                                                 view()
+                                                    .flex_row()
+                                                    .justify_between()
+                                                    .items_center()
                                                     .px_1()
-                                                    .bg(move || theme().secondary)
-                                                    .text_color(move || {
-                                                        theme().secondary_foreground
-                                                    })
-                                                    .on_press(focus_chat)
+                                                    .bg(move || theme().primary)
+                                                    .text_color(move || theme().primary_foreground)
                                                     .child(text(move || {
-                                                        tr(lang.get(), "[Back Esc]", "[返回对话 Esc]")
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        scroll().flex_1().child(
-                                            view()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
+                                                        tr(
+                                                            lang.get(),
+                                                            "⚙ OpenAI-Compatible Provider Settings",
+                                                            "⚙ OpenAI 兼容模型后端配置",
+                                                        )
+                                                    }))
+                                                    .child(
+                                                        view()
+                                                            .px_1()
+                                                            .bg(move || theme().secondary)
+                                                            .text_color(move || {
+                                                                theme().secondary_foreground
+                                                            })
+                                                            .on_press(focus_chat)
+                                                            .child(text(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "[✕ Esc]",
+                                                                    "[✕ 返回 Esc]",
+                                                                )
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                scroll().flex_1().child(
+                                                    view()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .p_1()
+                                                        .child(
                                                     text(move || {
                                                         format!(
                                                             "{}{cfg_path_str}",
@@ -2097,7 +2110,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                                      ),
                                              ),
                                      )
-                                        ),
+                                                ),
+                                            ),
                                     )
                             },
                         ))
@@ -2105,64 +2119,77 @@ pub fn SshshipApp() -> impl IntoElement {
                             move || active_pane.get() == ActivePane::Bootstrap,
                             move || {
                                 view()
-                                    .max_h(relative(0.6))
+                                    .max_h(relative(0.65))
                                     .flex_shrink_0()
                                     .flex_col()
-                                    .gap_1()
-                                    .p_1()
-                                    .border_b_1()
-                                    .border_color(move || theme().border)
+                                    .border_1()
+                                    .rounded_md()
+                                    .border_color(move || theme().primary)
+                                    .bg(move || theme().card)
                                     .child(
                                         view()
-                                            .flex_row()
-                                            .justify_between()
-                                            .child(
-                                                text(move || {
-                                                    if boot_is_edit.get() {
-                                                        let alias = boot_alias.get();
-                                                        let label = if alias.trim().is_empty() {
-                                                            "host".to_string()
-                                                        } else {
-                                                            alias.trim().to_string()
-                                                        };
-                                                        match lang.get() {
-                                                            Lang::Zh => format!(
-                                                                "🔧 编辑主机与认证 · {label}（钥匙串 / 密钥 / 配置）"
-                                                            ),
-                                                            Lang::En => format!(
-                                                                "🔧 Edit Host & Auth · {label} (Keychain / Key / Config)"
-                                                            ),
-                                                        }
-                                                    } else {
-                                                        tr(
-                                                            lang.get(),
-                                                            "🔑 New Host Secure Bootstrap (Keychain + Dedicated ed25519)",
-                                                            "🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）",
-                                                        )
-                                                        .to_string()
-                                                    }
-                                                })
-                                                .text_color(move || theme().primary),
-                                            )
+                                            .flex_1()
+                                            .flex_col()
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .bg(move || theme().card)
                                             .child(
                                                 view()
+                                                    .flex_row()
+                                                    .justify_between()
+                                                    .items_center()
                                                     .px_1()
-                                                    .bg(move || theme().secondary)
-                                                    .text_color(move || {
-                                                        theme().secondary_foreground
-                                                    })
-                                                    .on_press(focus_chat)
+                                                    .bg(move || theme().primary)
+                                                    .text_color(move || theme().primary_foreground)
                                                     .child(text(move || {
-                                                        tr(lang.get(), "[Back Esc]", "[返回 Esc]")
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        scroll().flex_1().child(
-                                            view()
-                                                .flex_col()
-                                                .gap_1()
-                                    .child(
+                                                        if boot_is_edit.get() {
+                                                            let alias = boot_alias.get();
+                                                            let label = if alias.trim().is_empty() {
+                                                                "host".to_string()
+                                                            } else {
+                                                                alias.trim().to_string()
+                                                            };
+                                                            match lang.get() {
+                                                                Lang::Zh => format!(
+                                                                    "🔧 编辑主机与认证 · {label}（钥匙串 / 密钥 / 配置）"
+                                                                ),
+                                                                Lang::En => format!(
+                                                                    "🔧 Edit Host & Auth · {label} (Keychain / Key / Config)"
+                                                                ),
+                                                            }
+                                                        } else {
+                                                            tr(
+                                                                lang.get(),
+                                                                "🔑 New Host Secure Bootstrap (Keychain + Dedicated ed25519)",
+                                                                "🔑 新主机安全接入向导（Keychain + 独立 ed25519 密钥）",
+                                                            )
+                                                            .to_string()
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        view()
+                                                            .px_1()
+                                                            .bg(move || theme().secondary)
+                                                            .text_color(move || {
+                                                                theme().secondary_foreground
+                                                            })
+                                                            .on_press(focus_chat)
+                                                            .child(text(move || {
+                                                                tr(
+                                                                    lang.get(),
+                                                                    "[✕ Esc]",
+                                                                    "[✕ 返回 Esc]",
+                                                                )
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                scroll().flex_1().child(
+                                                    view()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .p_1()
+                                                        .child(
                                         text(move || {
                                             tr(
                                                 lang.get(),
@@ -2461,7 +2488,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                                     })),
                                             ),
                                     )
-                                        ),
+                                                ),
+                                            ),
                                     )
                             },
                         ))
@@ -2487,15 +2515,29 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 |e| e.id,
                                                 move |item, _| {
                                                     let entry = item.get();
+                                                    let dimmed = matches!(
+                                                        active_pane.get(),
+                                                        ActivePane::Settings | ActivePane::Bootstrap
+                                                    );
                                                     match entry.kind {
                                                         ChatEntryKind::User => view()
                                                             .flex_row()
-                                                            .bg(move || theme().secondary)
+                                                            .bg(move || {
+                                                                if dimmed {
+                                                                    theme().background
+                                                                } else {
+                                                                    theme().secondary
+                                                                }
+                                                            })
                                                             .px_1()
                                                             .child(
                                                                 text("▎ ")
                                                                     .text_color(move || {
-                                                                        theme().primary
+                                                                        if dimmed {
+                                                                            theme().muted_foreground
+                                                                        } else {
+                                                                            theme().primary
+                                                                        }
                                                                     }),
                                                             )
                                                             .child(
@@ -2511,20 +2553,37 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                             )
                                                                         })
                                                                         .text_color(move || {
-                                                                            theme().primary
+                                                                            if dimmed {
+                                                                                theme().muted_foreground
+                                                                            } else {
+                                                                                theme().primary
+                                                                            }
                                                                         }),
                                                                     )
                                                                     .child(
                                                                         text(entry.text.clone())
                                                                             .text_color(move || {
-                                                                                theme().secondary_foreground
+                                                                                if dimmed {
+                                                                                    theme().muted_foreground
+                                                                                } else {
+                                                                                    theme().secondary_foreground
+                                                                                }
                                                                             }),
                                                                     ),
                                                             ),
                                                         ChatEntryKind::Assistant => view()
                                                             .px_1()
                                                             .py_1()
-                                                            .child(text(entry.text.clone())),
+                                                            .child(
+                                                                text(entry.text.clone())
+                                                                    .text_color(move || {
+                                                                        if dimmed {
+                                                                            theme().muted_foreground
+                                                                        } else {
+                                                                            theme().foreground
+                                                                        }
+                                                                    }),
+                                                            ),
                                                         ChatEntryKind::Tool
                                                         | ChatEntryKind::System => view()
                                                             .px_1()
@@ -2539,7 +2598,11 @@ pub fn SshshipApp() -> impl IntoElement {
                                                             .child(
                                                                 text(format!("✓ {}", entry.text))
                                                                     .text_color(move || {
-                                                                        theme().primary
+                                                                        if dimmed {
+                                                                            theme().muted_foreground
+                                                                        } else {
+                                                                            theme().primary
+                                                                        }
                                                                     }),
                                                             ),
                                                         ChatEntryKind::Error => view()
