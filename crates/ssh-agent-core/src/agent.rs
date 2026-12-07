@@ -111,26 +111,60 @@ impl AgentSession {
 
     /// Drain queued runtime events and prepend them as a compact context block to `user_input`.
     pub fn compose_user_message_with_events(&mut self, user_input: String) -> String {
-        if self.pending_runtime_events.is_empty() {
-            return user_input;
+        self.compose_user_message(user_input, None)
+    }
+
+    /// Compose the outgoing user turn by prepending any queued runtime events and
+    /// optional user-pinned Host/Rule context (omitted when `pinned_context` is `None`).
+    pub fn compose_user_message(
+        &mut self,
+        user_input: String,
+        pinned_context: Option<&str>,
+    ) -> String {
+        let mut sections: Vec<String> = Vec::new();
+        if !self.pending_runtime_events.is_empty() {
+            let mut lines = Vec::with_capacity(self.pending_runtime_events.len());
+            while let Some(ev) = self.pending_runtime_events.pop_front() {
+                lines.push(format!("- {ev}"));
+            }
+            sections.push(format!("[近期运行日志]\n{}", lines.join("\n")));
         }
-        let mut lines = Vec::with_capacity(self.pending_runtime_events.len());
-        while let Some(ev) = self.pending_runtime_events.pop_front() {
-            lines.push(format!("- {ev}"));
+        if let Some(pin) = pinned_context
+            && !pin.trim().is_empty()
+        {
+            sections.push(format!("[当前已 Pin 上下文]\n{}", pin.trim()));
         }
-        format!("[近期运行日志]\n{}\n\n{user_input}", lines.join("\n"))
+        if sections.is_empty() {
+            user_input
+        } else {
+            format!("{}\n\n{user_input}", sections.join("\n\n"))
+        }
     }
 
     /// Send a user message and run the tool-calling loop until the model returns a final reply.
     pub async fn send_user_message<F>(
         &mut self,
         user_input: impl Into<String>,
+        on_event: F,
+    ) -> Result<AgentTurnResult, AgentError>
+    where
+        F: FnMut(AgentEvent),
+    {
+        self.send_user_message_with_pin(user_input, None, on_event)
+            .await
+    }
+
+    /// Send a user message with optional pinned Host/Rule context.
+    pub async fn send_user_message_with_pin<F>(
+        &mut self,
+        user_input: impl Into<String>,
+        pinned_context: Option<&str>,
         mut on_event: F,
     ) -> Result<AgentTurnResult, AgentError>
     where
         F: FnMut(AgentEvent),
     {
-        let composed = self.compose_user_message_with_events(user_input.into());
+        let composed = self.compose_user_message(user_input.into(), pinned_context);
         self.messages.push(ChatMessage::user(composed));
         let tools = tool_definitions();
 

@@ -303,5 +303,16 @@ Host loop-b
         // Without pending events, user message stays untouched
         let plain = session.compose_user_message_with_events("hello".to_string());
         assert_eq!(plain, "hello");
+
+        // With pinned context, `[当前已 Pin 上下文]` is prepended; without pin, nothing is injected
+        let with_pin = session.compose_user_message(
+            "改成端口 2222".to_string(),
+            Some("Target: [HOST] prod-db (source: config:10)"),
+        );
+        assert!(with_pin.starts_with("[当前已 Pin 上下文]\nTarget: [HOST] prod-db"));
+        assert!(with_pin.ends_with("改成端口 2222"));
+
+        let without_pin = session.compose_user_message("列出所有主机".to_string(), None);
+        assert_eq!(without_pin, "列出所有主机");
     }
 }

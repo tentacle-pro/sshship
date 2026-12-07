@@ -8,6 +8,7 @@
 //! - Context-aware dynamic footer bar
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{
     Mutex, OnceLock,
@@ -20,7 +21,7 @@ use nsh_base::theme;
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 use ssh_agent_core::ChangeProposal;
-use ssh_config_core::{ConfigDocument, HostSummary};
+use ssh_config_core::{ConfigDocument, ConfigEntry, EntryKind, HostSummary, ResolvedConfigView};
 
 use crate::config::ProviderProfile;
 use crate::i18n::{Lang, set_current_lang, tr};
@@ -56,9 +57,12 @@ pub struct ChatEntry {
 pub struct UiSnapshot {
     pub lang: Lang,
     pub hosts: Vec<HostSummary>,
+    pub resolved_view: ResolvedConfigView,
     pub raw_config: String,
     pub filter_query: String,
     pub selected_alias: Option<String>,
+    pub selected_entry_id: Option<String>,
+    pub pinned_entry_id: Option<String>,
     pub providers: Vec<ProviderProfile>,
     pub provider_idx: usize,
     pub active_provider: String,
@@ -101,9 +105,16 @@ pub fn bridge() -> &'static AppBridge {
         snapshot: Mutex::new(UiSnapshot {
             lang: Lang::En,
             hosts: Vec::new(),
+            resolved_view: ResolvedConfigView {
+                root_path: PathBuf::new(),
+                entries: Vec::new(),
+                included_files: Vec::new(),
+            },
             raw_config: String::new(),
             filter_query: String::new(),
             selected_alias: None,
+            selected_entry_id: None,
+            pinned_entry_id: None,
             providers: Vec::new(),
             provider_idx: 0,
             active_provider: "lm-studio".to_string(),
@@ -173,9 +184,16 @@ pub fn init_bridge(
     *b.snapshot.lock().unwrap() = UiSnapshot {
         lang,
         hosts: Vec::new(),
+        resolved_view: ResolvedConfigView {
+            root_path: PathBuf::new(),
+            entries: Vec::new(),
+            included_files: Vec::new(),
+        },
         raw_config: String::new(),
         filter_query: String::new(),
         selected_alias: None,
+        selected_entry_id: None,
+        pinned_entry_id: None,
         providers,
         provider_idx,
         active_provider,
@@ -295,35 +313,70 @@ fn drain_events() -> Vec<WorkerEvent> {
     out
 }
 
-fn fuzzy_matches(host: &HostSummary, query: &str) -> bool {
+fn fuzzy_matches_entry(entry: &ConfigEntry, query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
     let hay = format!(
-        "{} {} {} {} {} {}",
-        host.alias,
-        host.patterns.join(" "),
-        host.hostname.as_deref().unwrap_or(""),
-        host.user.as_deref().unwrap_or(""),
-        host.proxy_jump.as_deref().unwrap_or(""),
-        host.note.as_deref().unwrap_or(""),
+        "{} {} {} {} {} {} {} {} {}",
+        entry.label,
+        entry.patterns.join(" "),
+        entry.match_criteria.as_deref().unwrap_or(""),
+        entry.hostname.as_deref().unwrap_or(""),
+        entry.user.as_deref().unwrap_or(""),
+        entry.proxy_jump.as_deref().unwrap_or(""),
+        entry.note.as_deref().unwrap_or(""),
+        entry.tags.join(" "),
+        entry.source_label,
     )
     .to_ascii_lowercase();
     q.split_whitespace().all(|tok| hay.contains(tok))
 }
 
-fn format_host_subtitle(h: &HostSummary) -> String {
-    let target = match (&h.user, &h.hostname, &h.port) {
-        (Some(u), Some(hn), Some(p)) => format!("{u}@{hn}:{p}"),
-        (Some(u), Some(hn), None) => format!("{u}@{hn}"),
-        (None, Some(hn), Some(p)) => format!("{hn}:{p}"),
-        (None, Some(hn), None) => hn.clone(),
-        _ => "(inherit)".to_string(),
-    };
-    match &h.proxy_jump {
-        Some(pj) => format!("{target} via {pj}"),
-        None => target,
+fn format_entry_subtitle(entry: &ConfigEntry, lang: Lang) -> String {
+    match entry.kind {
+        EntryKind::Host => {
+            let target = match (&entry.user, &entry.hostname, &entry.port) {
+                (Some(u), Some(hn), Some(p)) => format!("{u}@{hn}:{p}"),
+                (Some(u), Some(hn), None) => format!("{u}@{hn}"),
+                (None, Some(hn), Some(p)) => format!("{hn}:{p}"),
+                (None, Some(hn), None) => hn.clone(),
+                _ => "(inherit)".to_string(),
+            };
+            let base = match &entry.proxy_jump {
+                Some(pj) => format!("{target} via {pj}"),
+                None => target,
+            };
+            if entry.is_included {
+                format!("{base} · {}", entry.source_label)
+            } else {
+                base
+            }
+        }
+        EntryKind::HostRule | EntryKind::MatchRule => {
+            let n = entry.affected_host_count;
+            let impact = match lang {
+                Lang::Zh => format!("↳ 影响 {n} 台主机"),
+                Lang::En => format!(
+                    "↳ affects {n} {}",
+                    if n == 1 { "host" } else { "hosts" }
+                ),
+            };
+            if entry.is_included {
+                format!("{impact} · {}", entry.source_label)
+            } else {
+                impact
+            }
+        }
+    }
+}
+
+fn format_entry_badge(entry: &ConfigEntry) -> String {
+    match entry.kind {
+        EntryKind::Host => format!("[HOST] {}", entry.label),
+        EntryKind::HostRule => format!("[RULE] {}", entry.label),
+        EntryKind::MatchRule => format!("[MATCH] {}", entry.label),
     }
 }
 
@@ -333,9 +386,12 @@ pub fn SshshipApp() -> impl IntoElement {
 
     let lang = signal(snap.lang);
     let hosts = signal(snap.hosts);
+    let resolved_view = signal(snap.resolved_view);
     let raw_config = signal(snap.raw_config);
     let filter_query = signal(snap.filter_query);
     let selected_alias = signal(snap.selected_alias);
+    let selected_entry_id = signal(snap.selected_entry_id);
+    let pinned_entry_id = signal(snap.pinned_entry_id);
 
     let providers = signal(snap.providers);
     let provider_idx = signal(snap.provider_idx);
@@ -395,9 +451,12 @@ pub fn SshshipApp() -> impl IntoElement {
         let mut s = bridge().snapshot.lock().unwrap();
         s.lang = lang.get();
         s.hosts = hosts.get();
+        s.resolved_view = resolved_view.get();
         s.raw_config = raw_config.get();
         s.filter_query = filter_query.get();
         s.selected_alias = selected_alias.get();
+        s.selected_entry_id = selected_entry_id.get();
+        s.pinned_entry_id = pinned_entry_id.get();
         s.providers = providers.get();
         s.provider_idx = provider_idx.get();
         s.active_provider = active_provider.get();
@@ -485,6 +544,21 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     };
 
+    let current_selected_entry = move || -> Option<ConfigEntry> {
+        let view = resolved_view.get();
+        if let Some(id) = selected_entry_id.get()
+            && let Some(e) = view.entry_by_id(&id)
+        {
+            return Some(e.clone());
+        }
+        if let Some(alias) = selected_alias.get()
+            && let Some(e) = view.entry_by_alias(&alias)
+        {
+            return Some(e.clone());
+        }
+        None
+    };
+
     let open_selected_bootstrap = move || {
         if busy.get() {
             notify_busy();
@@ -494,16 +568,40 @@ pub fn SshshipApp() -> impl IntoElement {
             focus_chat();
             return;
         }
-        if let Some(alias) = selected_alias.get()
-            && let Some(h) = hosts.get().into_iter().find(|h| h.alias == alias && !h.is_wildcard)
-        {
-            boot_original_alias.set(Some(h.alias.clone()));
-            boot_alias.set(h.alias);
-            boot_hostname.set(h.hostname.unwrap_or_default());
-            boot_port.set(h.port.unwrap_or_else(|| "22".to_string()));
-            boot_user.set(h.user.unwrap_or_default());
-            boot_proxy.set(h.proxy_jump.unwrap_or_default());
-            boot_note.set(h.note.unwrap_or_default());
+        if let Some(entry) = current_selected_entry() {
+            if entry.kind.is_rule() {
+                let msg = tr(
+                    lang.get(),
+                    "Rule/Match blocks are edited via AI chat + Diff proposal (press `p` to pin it to AI).",
+                    "Rule / Match 规则块不支持表单编辑，请按 `p` Pin 给 AI 对话生成 Diff 提案修改。",
+                )
+                .to_string();
+                push_entry(ChatEntryKind::System, msg);
+                return;
+            }
+            if entry.is_included {
+                let msg = match lang.get() {
+                    Lang::Zh => format!(
+                        "主机 `{}` 来自 Include 子文件 `{}`（当前表单仅编辑主配置文件，可按 `p` Pin 给 AI 查看/讨论）。",
+                        entry.label,
+                        entry.source_path.display()
+                    ),
+                    Lang::En => format!(
+                        "Host `{}` comes from included file `{}` (form edits main config only; press `p` to pin to AI).",
+                        entry.label,
+                        entry.source_path.display()
+                    ),
+                };
+                push_entry(ChatEntryKind::System, msg);
+                return;
+            }
+            boot_original_alias.set(Some(entry.label.clone()));
+            boot_alias.set(entry.label);
+            boot_hostname.set(entry.hostname.unwrap_or_default());
+            boot_port.set(entry.port.unwrap_or_else(|| "22".to_string()));
+            boot_user.set(entry.user.unwrap_or_default());
+            boot_proxy.set(entry.proxy_jump.unwrap_or_default());
+            boot_note.set(entry.note.unwrap_or_default());
             boot_password.set(String::new());
             boot_is_edit.set(true);
             chat_ref.blur();
@@ -560,16 +658,42 @@ pub fn SshshipApp() -> impl IntoElement {
                     }
                     WorkerEvent::ConfigLoaded {
                         hosts: list,
+                        resolved_view: rview,
                         raw_content,
                         audit_lines,
                         perm_warning,
                     } => {
-                        if selected_alias.get().is_none()
-                            && let Some(first) = list.iter().find(|h| !h.is_wildcard)
+                        // Preserve existing selection by id or alias, else select first connectable host (or first entry)
+                        let next_sel = selected_entry_id
+                            .get()
+                            .and_then(|id| rview.entry_by_id(&id))
+                            .or_else(|| {
+                                selected_alias
+                                    .get()
+                                    .and_then(|a| rview.entry_by_alias(&a))
+                            })
+                            .or_else(|| rview.entries.iter().find(|e| e.kind == EntryKind::Host))
+                            .or_else(|| rview.entries.first())
+                            .cloned();
+                        if let Some(sel) = next_sel {
+                            selected_entry_id.set(Some(sel.id.clone()));
+                            selected_alias.set(if sel.kind == EntryKind::Host {
+                                Some(sel.label.clone())
+                            } else {
+                                None
+                            });
+                        } else {
+                            selected_entry_id.set(None);
+                            selected_alias.set(None);
+                        }
+                        // Clear stale pin if the pinned entry no longer exists
+                        if let Some(pid) = pinned_entry_id.get()
+                            && rview.entry_by_id(&pid).is_none()
                         {
-                            selected_alias.set(Some(first.alias.clone()));
+                            pinned_entry_id.set(None);
                         }
                         hosts.set(list);
+                        resolved_view.set(rview);
                         raw_config.set(raw_content);
                         last_queried_auth_alias.set(None);
                         if let Some(pw) = perm_warning {
@@ -637,13 +761,20 @@ pub fn SshshipApp() -> impl IntoElement {
                     }
                     WorkerEvent::ProposalWritten {
                         hosts: list,
+                        resolved_view: rview,
                         raw_content,
                         backup_note,
                     } => {
                         bridge()
                             .has_pending_proposal
                             .store(false, Ordering::SeqCst);
+                        if let Some(pid) = pinned_entry_id.get()
+                            && rview.entry_by_id(&pid).is_none()
+                        {
+                            pinned_entry_id.set(None);
+                        }
                         hosts.set(list);
+                        resolved_view.set(rview);
                         raw_config.set(raw_content);
                         last_queried_auth_alias.set(None);
                         push_entry(ChatEntryKind::Success, backup_note);
@@ -679,53 +810,69 @@ pub fn SshshipApp() -> impl IntoElement {
         }
     });
 
-    // Helper: move host selection up/down by delta
+    // Helper: move selection up/down along the exact OpenSSH parse-ordered list
     let move_host_selection = move |delta: isize| {
         let q = filter_query.get();
-        let filtered: Vec<HostSummary> = hosts
+        let filtered: Vec<ConfigEntry> = resolved_view
             .get()
+            .entries
             .into_iter()
-            .filter(|h| fuzzy_matches(h, &q))
+            .filter(|e| fuzzy_matches_entry(e, &q))
             .collect();
         if filtered.is_empty() {
             return;
         }
-        let cur_idx = selected_alias
+        let cur_idx = selected_entry_id
             .get()
-            .and_then(|sel| filtered.iter().position(|h| h.alias == sel))
+            .and_then(|sel| filtered.iter().position(|e| e.id == sel))
             .unwrap_or(0) as isize;
         let next = (cur_idx + delta).clamp(0, (filtered.len() - 1) as isize) as usize;
-        selected_alias.set(Some(filtered[next].alias.clone()));
+        let chosen = &filtered[next];
+        selected_entry_id.set(Some(chosen.id.clone()));
+        selected_alias.set(if chosen.kind == EntryKind::Host {
+            Some(chosen.label.clone())
+        } else {
+            None
+        });
+    };
+
+    let toggle_pin_selected = move || {
+        let Some(entry) = current_selected_entry() else {
+            return;
+        };
+        if pinned_entry_id.get().as_deref() == Some(entry.id.as_str()) {
+            pinned_entry_id.set(None);
+        } else {
+            pinned_entry_id.set(Some(entry.id));
+        }
     };
 
     let connect_selected = move || {
-        let alias = selected_alias.get().or_else(|| {
-            hosts
+        let entry = current_selected_entry().or_else(|| {
+            let q = filter_query.get();
+            resolved_view
                 .get()
+                .entries
                 .into_iter()
-                .find(|h| !h.is_wildcard && fuzzy_matches(h, &filter_query.get()))
-                .map(|h| h.alias)
+                .find(|e| e.kind == EntryKind::Host && fuzzy_matches_entry(e, &q))
         });
-        if let Some(target) = alias {
-            let is_wildcard = hosts
-                .get()
-                .iter()
-                .find(|h| h.alias == target)
-                .is_some_and(|h| h.is_wildcard);
-            if is_wildcard {
+        if let Some(target) = entry {
+            if !target.kind.is_connectable() {
                 let msg = match lang.get() {
                     Lang::Zh => format!(
-                        "`{target}` 是通配/托底规则（非真实主机），不可直连，仅作配置预览。"
+                        "`{}` 是配置规则块（非可直连主机），可按 `p` Pin 给 AI 分析或查看右侧影响的主机。",
+                        target.label
                     ),
                     Lang::En => format!(
-                        "`{target}` is a wildcard/catch-all pattern (not a real host) and cannot be connected directly."
+                        "`{}` is a rule block (not connectable). Press `p` to pin it to AI or inspect affected hosts on the right.",
+                        target.label
                     ),
                 };
-                push_entry(ChatEntryKind::Error, msg);
+                push_entry(ChatEntryKind::System, msg);
                 return;
             }
             save_snapshot();
-            *bridge().pending_ssh_alias.lock().unwrap() = Some(target);
+            *bridge().pending_ssh_alias.lock().unwrap() = Some(target.label);
             bridge().exit_requested.store(true, Ordering::SeqCst);
         } else {
             push_entry(
@@ -991,6 +1138,11 @@ pub fn SshshipApp() -> impl IntoElement {
             open_selected_bootstrap();
         }
     });
+    on_key("p", move |_| {
+        if active_pane.get() == ActivePane::Hosts {
+            toggle_pin_selected();
+        }
+    });
     on_key("enter", move |_| {
         if active_pane.get() == ActivePane::Hosts {
             connect_selected();
@@ -1139,7 +1291,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                 .gap_1()
                                 .child(
                                     text(move || {
-                                        let count = hosts.get().len();
+                                        let rv = resolved_view.get();
+                                        let host_count = rv
+                                            .entries
+                                            .iter()
+                                            .filter(|e| e.kind == EntryKind::Host)
+                                            .count();
+                                        let rule_count = rv.entries.len().saturating_sub(host_count);
                                         let mark = if matches!(
                                             active_pane.get(),
                                             ActivePane::Hosts | ActivePane::Search
@@ -1148,7 +1306,11 @@ pub fn SshshipApp() -> impl IntoElement {
                                         } else {
                                             "  "
                                         };
-                                        format!("{mark}HOSTS ({count})")
+                                        if rule_count > 0 {
+                                            format!("{mark}HOSTS ({host_count}) · RULES ({rule_count})")
+                                        } else {
+                                            format!("{mark}HOSTS ({host_count})")
+                                        }
                                     })
                                     .text_color(move || {
                                         if matches!(
@@ -1210,61 +1372,109 @@ pub fn SshshipApp() -> impl IntoElement {
                                 ),
                         )
                         .child(
-                            // Scrollable Host list
+                            // Scrollable ordered Host & Rule list (exact OpenSSH parse order)
                             scroll().flex_1().child(
                                 view().flex_col().gap_1().child(each(
                                     move || {
                                         let q = filter_query.get();
-                                        hosts
+                                        resolved_view
                                             .get()
+                                            .entries
                                             .into_iter()
-                                            .filter(|h| fuzzy_matches(h, &q))
+                                            .filter(|e| fuzzy_matches_entry(e, &q))
                                             .collect::<Vec<_>>()
                                     },
-                                    |h| format!("{}:{}", h.alias, h.line_number),
+                                    |e| e.id.clone(),
                                     move |item, _| {
-                                        let alias_click = item.get().alias.clone();
-                                        let alias_bg1 = item.get().alias.clone();
-                                        let alias_bg2 = item.get().alias.clone();
-                                        let alias_bg3 = item.get().alias.clone();
-                                        let alias_fg = item.get().alias.clone();
-                                        let alias_sub = item.get().alias.clone();
-                                        let alias_note = item.get().alias.clone();
+                                        let entry_init = item.get();
+                                        let id_click = entry_init.id.clone();
+                                        let alias_click = if entry_init.kind == EntryKind::Host {
+                                            Some(entry_init.label.clone())
+                                        } else {
+                                            None
+                                        };
+                                        let id_bg1 = entry_init.id.clone();
+                                        let id_bg2 = entry_init.id.clone();
+                                        let id_bg3 = entry_init.id.clone();
+                                        let id_fg = entry_init.id.clone();
+                                        let id_sub = entry_init.id.clone();
+                                        let id_note = entry_init.id.clone();
+                                        let is_rule = entry_init.kind.is_rule();
                                         // Paint selection `.bg(...)` on each 1-row child instead of the 3-row parent,
                                         // because nsh-platform-tui skips bandless fills on views >= CONTAINER_ROWS (3).
                                         view()
                                             .flex_col()
                                             .on_press(move || {
-                                                selected_alias.set(Some(alias_click.clone()));
+                                                selected_entry_id.set(Some(id_click.clone()));
+                                                selected_alias.set(alias_click.clone());
                                                 focus_hosts();
                                             })
                                             .child(
                                                 view()
                                                     .px_1()
                                                     .bg(move || {
-                                                        if selected_alias.get().as_deref()
-                                                            == Some(alias_bg1.as_str())
+                                                        if selected_entry_id.get().as_deref()
+                                                            == Some(id_bg1.as_str())
                                                         {
                                                             theme().primary
+                                                        } else if is_rule {
+                                                            theme().secondary
                                                         } else {
                                                             theme().background
                                                         }
                                                     })
                                                     .child(
                                                         text(move || {
-                                                            let h = item.get();
-                                                            if h.is_wildcard {
-                                                                format!("* {}", h.alias)
+                                                            let e = item.get();
+                                                            let pin_prefix = if pinned_entry_id
+                                                                .get()
+                                                                .as_deref()
+                                                                == Some(e.id.as_str())
+                                                            {
+                                                                "📌 "
                                                             } else {
-                                                                h.alias
+                                                                ""
+                                                            };
+                                                            match e.kind {
+                                                                EntryKind::Host => {
+                                                                    let tags_suffix = if e
+                                                                        .tags
+                                                                        .is_empty()
+                                                                    {
+                                                                        String::new()
+                                                                    } else {
+                                                                        format!(
+                                                                            " [{}]",
+                                                                            e.tags.join(",")
+                                                                        )
+                                                                    };
+                                                                    format!(
+                                                                        "{pin_prefix}{}{tags_suffix}",
+                                                                        e.label
+                                                                    )
+                                                                }
+                                                                EntryKind::HostRule => {
+                                                                    format!(
+                                                                        "{pin_prefix}§ [RULE] {}",
+                                                                        e.label
+                                                                    )
+                                                                }
+                                                                EntryKind::MatchRule => {
+                                                                    format!(
+                                                                        "{pin_prefix}§ [MATCH] {}",
+                                                                        e.label
+                                                                    )
+                                                                }
                                                             }
                                                         })
                                                         .whitespace_nowrap()
                                                         .text_color(move || {
-                                                            if selected_alias.get().as_deref()
-                                                                == Some(alias_fg.as_str())
+                                                            if selected_entry_id.get().as_deref()
+                                                                == Some(id_fg.as_str())
                                                             {
                                                                 theme().primary_foreground
+                                                            } else if is_rule {
+                                                                theme().muted_foreground
                                                             } else {
                                                                 theme().foreground
                                                             }
@@ -1275,22 +1485,27 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 view()
                                                     .px_1()
                                                     .bg(move || {
-                                                        if selected_alias.get().as_deref()
-                                                            == Some(alias_bg2.as_str())
+                                                        if selected_entry_id.get().as_deref()
+                                                            == Some(id_bg2.as_str())
                                                         {
                                                             theme().primary
+                                                        } else if is_rule {
+                                                            theme().secondary
                                                         } else {
                                                             theme().background
                                                         }
                                                     })
                                                     .child(
                                                         text(move || {
-                                                            format_host_subtitle(&item.get())
+                                                            format_entry_subtitle(
+                                                                &item.get(),
+                                                                lang.get(),
+                                                            )
                                                         })
                                                         .whitespace_nowrap()
                                                         .text_color(move || {
-                                                            if selected_alias.get().as_deref()
-                                                                == Some(alias_sub.as_str())
+                                                            if selected_entry_id.get().as_deref()
+                                                                == Some(id_sub.as_str())
                                                             {
                                                                 theme().primary_foreground
                                                             } else {
@@ -1302,13 +1517,13 @@ pub fn SshshipApp() -> impl IntoElement {
                                             .child(when(
                                                 move || item.get().note.is_some(),
                                                 move || {
-                                                    let alias_bg3 = alias_bg3.clone();
-                                                    let alias_note = alias_note.clone();
+                                                    let id_bg3 = id_bg3.clone();
+                                                    let id_note = id_note.clone();
                                                     view()
                                                         .px_1()
                                                         .bg(move || {
-                                                            if selected_alias.get().as_deref()
-                                                                == Some(alias_bg3.as_str())
+                                                            if selected_entry_id.get().as_deref()
+                                                                == Some(id_bg3.as_str())
                                                             {
                                                                 theme().primary
                                                             } else {
@@ -1321,8 +1536,8 @@ pub fn SshshipApp() -> impl IntoElement {
                                                             })
                                                             .whitespace_nowrap()
                                                             .text_color(move || {
-                                                                if selected_alias.get().as_deref()
-                                                                    == Some(alias_note.as_str())
+                                                                if selected_entry_id.get().as_deref()
+                                                                    == Some(id_note.as_str())
                                                                 {
                                                                     theme().primary_foreground
                                                                 } else {
@@ -2378,9 +2593,10 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                     busy.set(true);
                                                                     chat_ref.blur();
                                                                     send_cmd(
-                                                                        WorkerCmd::SendMessage(
-                                                                            prompt,
-                                                                        ),
+                                                                        WorkerCmd::SendMessage {
+                                                                            text: prompt,
+                                                                            pinned_context: None,
+                                                                        },
                                                                     );
                                                                 })
                                                                 .child(text(move || {
@@ -2577,6 +2793,163 @@ pub fn SshshipApp() -> impl IntoElement {
                                                 .flex_col()
                                                 .gap_1()
                                                 .child(
+                                                    // Dynamic Context Pin Bar above chat input:
+                                                    // Unpinned = AI gets no unsolicited selection context;
+                                                    // Pinned = selected Host/Rule context is injected into AI turns.
+                                                    dynamic(move || {
+                                                        let rv = resolved_view.get();
+                                                        let cur_lang = lang.get();
+                                                        let pinned_entry = pinned_entry_id
+                                                            .get()
+                                                            .and_then(|id| {
+                                                                rv.entry_by_id(&id).cloned()
+                                                            });
+                                                        let selected_entry =
+                                                            current_selected_entry();
+
+                                                        match (pinned_entry, selected_entry) {
+                                                            (Some(pin), sel_opt) => {
+                                                                let pin_badge = format!(
+                                                                    "📌 {} ({}:{})",
+                                                                    format_entry_badge(&pin),
+                                                                    pin.source_label,
+                                                                    pin.line_number
+                                                                );
+                                                                let switch_target = sel_opt
+                                                                    .filter(|s| s.id != pin.id);
+                                                                let mut actions =
+                                                                    view().flex_row().gap_1();
+                                                                if let Some(sw) = switch_target {
+                                                                    let sw_id = sw.id.clone();
+                                                                    let sw_lbl = match cur_lang {
+                                                                        Lang::Zh => format!(
+                                                                            "[改 Pin: {}]",
+                                                                            sw.label
+                                                                        ),
+                                                                        Lang::En => format!(
+                                                                            "[Pin {}]",
+                                                                            sw.label
+                                                                        ),
+                                                                    };
+                                                                    actions = actions.child(
+                                                                        view()
+                                                                            .px_1()
+                                                                            .bg(move || {
+                                                                                theme().secondary
+                                                                            })
+                                                                            .text_color(move || {
+                                                                                theme()
+                                                                                    .secondary_foreground
+                                                                            })
+                                                                            .on_press(move || {
+                                                                                pinned_entry_id
+                                                                                    .set(Some(
+                                                                                        sw_id
+                                                                                            .clone(),
+                                                                                    ));
+                                                                            })
+                                                                            .child(
+                                                                                text(sw_lbl)
+                                                                                    .whitespace_nowrap(),
+                                                                            ),
+                                                                    );
+                                                                }
+                                                                actions = actions.child(
+                                                                    view()
+                                                                        .px_1()
+                                                                        .bg(move || {
+                                                                            theme().secondary
+                                                                        })
+                                                                        .text_color(move || {
+                                                                            theme()
+                                                                                .secondary_foreground
+                                                                        })
+                                                                        .on_press(move || {
+                                                                            pinned_entry_id
+                                                                                .set(None);
+                                                                        })
+                                                                        .child(
+                                                                            text(tr(
+                                                                                cur_lang,
+                                                                                "[Unpin]",
+                                                                                "[取消 Pin]",
+                                                                            ))
+                                                                            .whitespace_nowrap(),
+                                                                        ),
+                                                                );
+                                                                view()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .px_1()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        text(pin_badge)
+                                                                            .whitespace_nowrap()
+                                                                            .text_color(move || {
+                                                                                theme().primary
+                                                                            }),
+                                                                    )
+                                                                    .child(actions)
+                                                            }
+                                                            (None, Some(sel)) => {
+                                                                let sel_id = sel.id.clone();
+                                                                let hint = match cur_lang {
+                                                                    Lang::Zh => format!(
+                                                                        "○ 选中: {}（未 Pin，不注入 AI 上下文）",
+                                                                        format_entry_badge(&sel)
+                                                                    ),
+                                                                    Lang::En => format!(
+                                                                        "○ Selected: {} (unpinned, not sent to AI)",
+                                                                        format_entry_badge(&sel)
+                                                                    ),
+                                                                };
+                                                                view()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .px_1()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        text(hint)
+                                                                            .whitespace_nowrap()
+                                                                            .text_color(move || {
+                                                                                theme()
+                                                                                    .muted_foreground
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        view()
+                                                                            .px_1()
+                                                                            .bg(move || {
+                                                                                theme().secondary
+                                                                            })
+                                                                            .text_color(move || {
+                                                                                theme()
+                                                                                    .secondary_foreground
+                                                                            })
+                                                                            .on_press(move || {
+                                                                                pinned_entry_id
+                                                                                    .set(Some(
+                                                                                        sel_id
+                                                                                            .clone(),
+                                                                                    ));
+                                                                            })
+                                                                            .child(
+                                                                                text(tr(
+                                                                                    cur_lang,
+                                                                                    "[📌 Pin p]",
+                                                                                    "[📌 Pin 到对话]",
+                                                                                ))
+                                                                                .whitespace_nowrap(),
+                                                                            ),
+                                                                    )
+                                                            }
+                                                            (None, None) => view().flex_row(),
+                                                        }
+                                                    }),
+                                                )
+                                                .child(
                                                     // Clean transparent Codex / CLI-style input area:
                                                     // Putting top/bottom hairline borders directly on both the prefix and `input()`
                                                     // disables nsh-platform-tui's default raised/focus background band on `input()`,
@@ -2676,10 +3049,20 @@ pub fn SshshipApp() -> impl IntoElement {
                                                                                 .set(String::new());
                                                                             busy.set(true);
                                                                             chat_ref.blur();
+                                                                            let pinned_context = pinned_entry_id
+                                                                                .get()
+                                                                                .and_then(|pid| {
+                                                                                    resolved_view
+                                                                                        .get()
+                                                                                        .format_pin_context(
+                                                                                            &pid,
+                                                                                        )
+                                                                                });
                                                                             send_cmd(
-                                                                                WorkerCmd::SendMessage(
-                                                                                    trimmed,
-                                                                                ),
+                                                                                WorkerCmd::SendMessage {
+                                                                                    text: trimmed,
+                                                                                    pinned_context,
+                                                                                },
                                                                             );
                                                                         }
                                                                     })
@@ -2739,30 +3122,37 @@ pub fn SshshipApp() -> impl IntoElement {
                         .p_1()
                         .gap_1()
                         .child(
-                            text(move || match selected_alias.get() {
-                                Some(alias) => {
-                                    let is_wc = hosts
-                                        .get()
-                                        .iter()
-                                        .find(|h| h.alias == alias)
-                                        .is_some_and(|h| h.is_wildcard);
-                                    if is_wc {
-                                        format!(
-                                            "CONFIG · {alias} {}",
-                                            tr(
-                                                lang.get(),
-                                                "[Wildcard · Not connectable]",
-                                                "[通配规则 · 不可直连]"
-                                            )
-                                        )
+                            text(move || match current_selected_entry() {
+                                Some(entry) => {
+                                    let inc_tag = if entry.is_included {
+                                        format!(" · {}", entry.source_label)
                                     } else {
-                                        format!("CONFIG · {alias}")
+                                        String::new()
+                                    };
+                                    match entry.kind {
+                                        EntryKind::Host => {
+                                            let tags_str = if entry.tags.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" [{}]", entry.tags.join(","))
+                                            };
+                                            format!(
+                                                "CONFIG · {}{tags_str}{inc_tag}",
+                                                entry.label
+                                            )
+                                        }
+                                        EntryKind::HostRule => {
+                                            format!("RULE · {}{inc_tag}", entry.label)
+                                        }
+                                        EntryKind::MatchRule => {
+                                            format!("MATCH · {}{inc_tag}", entry.label)
+                                        }
                                     }
                                 }
                                 None => tr(
                                     lang.get(),
-                                    "CONFIG · No host selected",
-                                    "CONFIG · 未选择主机",
+                                    "CONFIG · No item selected",
+                                    "CONFIG · 未选择条目",
                                 )
                                 .to_string(),
                             })
@@ -2773,36 +3163,187 @@ pub fn SshshipApp() -> impl IntoElement {
                             scroll().flex_1().child(
                                 view()
                                     .flex_col()
+                                    .gap_1()
                                     .selectable(true)
                                     .on_text_selection_change(|ev: &TextSelectionEvent| {
                                         if !ev.text.is_empty() {
                                             copy_to_system_clipboard(&ev.text);
                                         }
                                     })
-                                    .child(
-                                        text(move || {
-                                            let Some(alias) = selected_alias.get() else {
-                                                return tr(
-                                                    lang.get(),
-                                                    "Select a host on the left to preview its config.",
-                                                    "在左侧选择主机以预览其配置段。",
-                                                )
-                                                .to_string();
-                                            };
-                                            let raw = raw_config.get();
-                                            let blocks =
-                                                ConfigDocument::parse(&raw).get_host_blocks(&alias);
-                                            if blocks.is_empty() {
-                                                match lang.get() {
-                                                    Lang::Zh => format!("未找到 `{alias}` 的原始配置段。"),
-                                                    Lang::En => format!("No config block found for `{alias}`."),
+                                    .child(dynamic(move || {
+                                        let cur_lang = lang.get();
+                                        let Some(entry) = current_selected_entry() else {
+                                            return view().flex_col().child(
+                                                text(tr(
+                                                    cur_lang,
+                                                    "Select a host or rule on the left to inspect.",
+                                                    "在左侧选择主机或规则以查看详情。",
+                                                ))
+                                                .whitespace_nowrap()
+                                                .text_color(move || theme().muted_foreground),
+                                            );
+                                        };
+                                        let rv = resolved_view.get();
+                                        let source_hdr =
+                                            format!("@ {}:{}", entry.source_label, entry.line_number);
+                                        let mut panel = view()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                text(source_hdr)
+                                                    .whitespace_nowrap()
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(text(entry.raw_block.clone()).whitespace_nowrap());
+
+                                        if entry.kind == EntryKind::Host {
+                                            let overlays = rv.matched_blocks_for_host(&entry.label);
+                                            let extra: Vec<_> = overlays
+                                                .into_iter()
+                                                .filter(|b| b.entry_id != entry.id)
+                                                .collect();
+                                            if !extra.is_empty() {
+                                                let title = match cur_lang {
+                                                    Lang::Zh => format!(
+                                                        "── 叠加规则 ({} 个相关段落) ──",
+                                                        extra.len()
+                                                    ),
+                                                    Lang::En => format!(
+                                                        "── OVERLAY ({} matched blocks) ──",
+                                                        extra.len()
+                                                    ),
+                                                };
+                                                let mut ov_rows: Vec<(String, u8)> =
+                                                    vec![(title, 2)];
+                                                for blk in extra {
+                                                    let cond = if blk.conditional {
+                                                        tr(cur_lang, " [conditional]", " [条件]")
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    ov_rows.push((
+                                                        format!(
+                                                            "{} ({}:{}){cond}",
+                                                            blk.label,
+                                                            blk.source_label,
+                                                            blk.line_number
+                                                        ),
+                                                        1,
+                                                    ));
+                                                    for d in blk.directives {
+                                                        if d.shadowed {
+                                                            let sh = tr(
+                                                                cur_lang,
+                                                                " [shadowed]",
+                                                                " [已被覆盖]",
+                                                            );
+                                                            ov_rows.push((
+                                                                format!(
+                                                                    "  ~ {} {}{sh}",
+                                                                    d.key, d.value
+                                                                ),
+                                                                0,
+                                                            ));
+                                                        } else if d.multi_value {
+                                                            ov_rows.push((
+                                                                format!(
+                                                                    "  + {} {}",
+                                                                    d.key, d.value
+                                                                ),
+                                                                2,
+                                                            ));
+                                                        } else {
+                                                            ov_rows.push((
+                                                                format!(
+                                                                    "  • {} {}",
+                                                                    d.key, d.value
+                                                                ),
+                                                                1,
+                                                            ));
+                                                        }
+                                                    }
                                                 }
-                                            } else {
-                                                blocks.join("\n\n")
+                                                panel = panel.child(
+                                                    view().flex_col().pt_1().children(
+                                                        ov_rows.into_iter().map(|(line, tone)| {
+                                                            text(line)
+                                                                .whitespace_nowrap()
+                                                                .text_color(move || match tone {
+                                                                    2 => theme().primary,
+                                                                    0 => theme().muted_foreground,
+                                                                    _ => theme().foreground,
+                                                                })
+                                                        }),
+                                                    ),
+                                                );
                                             }
-                                        })
-                                        .whitespace_nowrap(),
-                                    ),
+                                        } else {
+                                            let affected = rv.affected_hosts_for_rule(&entry.id);
+                                            let title = match cur_lang {
+                                                Lang::Zh => format!(
+                                                    "── 影响主机 ({} 台) ──",
+                                                    affected.len()
+                                                ),
+                                                Lang::En => format!(
+                                                    "── AFFECTS {} HOST(S) ──",
+                                                    affected.len()
+                                                ),
+                                            };
+                                            let mut rows: Vec<(String, u8)> = vec![(title, 2)];
+                                            if affected.is_empty() {
+                                                rows.push((
+                                                    tr(
+                                                        cur_lang,
+                                                        "  (no concrete hosts matched)",
+                                                        "  （未匹配到具名登录主机）",
+                                                    )
+                                                    .to_string(),
+                                                    0,
+                                                ));
+                                            } else {
+                                                for h in affected {
+                                                    let ov = if h.overridden_keys.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        match cur_lang {
+                                                            Lang::Zh => format!(
+                                                                " [局部覆盖: {}]",
+                                                                h.overridden_keys.join(", ")
+                                                            ),
+                                                            Lang::En => format!(
+                                                                " [overrides: {}]",
+                                                                h.overridden_keys.join(", ")
+                                                            ),
+                                                        }
+                                                    };
+                                                    rows.push((
+                                                        format!(
+                                                            "  • {} ({}:{}){ov}",
+                                                            h.alias,
+                                                            h.source_label,
+                                                            h.line_number
+                                                        ),
+                                                        1,
+                                                    ));
+                                                }
+                                            }
+                                            panel = panel.child(
+                                                view().flex_col().pt_1().children(
+                                                    rows.into_iter().map(|(line, tone)| {
+                                                        text(line)
+                                                            .whitespace_nowrap()
+                                                            .text_color(move || match tone {
+                                                                2 => theme().primary,
+                                                                0 => theme().muted_foreground,
+                                                                _ => theme().foreground,
+                                                            })
+                                                    }),
+                                                ),
+                                            );
+                                        }
+
+                                        panel
+                                    })),
                             ),
                         )
                         .child(
@@ -3039,28 +3580,38 @@ pub fn SshshipApp() -> impl IntoElement {
                                         }))
                                 })),
                         )
-                        .child(
-                            view()
-                                .border_t_1()
-                                .border_color(move || theme().border)
-                                .pt_1()
-                                .flex_row()
-                                .gap_1()
-                                .child(
-                                    view()
-                                        .px_1()
-                                        .bg(move || theme().secondary)
-                                        .text_color(move || theme().secondary_foreground)
-                                        .on_press(sync_terminfo_selected)
-                                        .child(
-                                            text(move || {
-                                                tr(lang.get(), "[Sync Terminfo]", "[同步 Terminfo]")
-                                            })
-                                            .whitespace_nowrap(),
-                                        ),
-                                ),
-                        ),
-                ),
+                        .child(when(
+                            move || {
+                                current_selected_entry()
+                                    .is_some_and(|e| e.kind == EntryKind::Host)
+                            },
+                            move || {
+                                view()
+                                    .border_t_1()
+                                    .border_color(move || theme().border)
+                                    .pt_1()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        view()
+                                            .px_1()
+                                            .bg(move || theme().secondary)
+                                            .text_color(move || theme().secondary_foreground)
+                                            .on_press(sync_terminfo_selected)
+                                            .child(
+                                                text(move || {
+                                                    tr(
+                                                        lang.get(),
+                                                        "[Sync Terminfo]",
+                                                        "[同步 Terminfo]",
+                                                    )
+                                                })
+                                                .whitespace_nowrap(),
+                                            ),
+                                    )
+                            },
+                        )),
+                )
         )
         .child(
             // Dynamic context-aware Footer Bar
@@ -3072,12 +3623,32 @@ pub fn SshshipApp() -> impl IntoElement {
                 .border_color(move || theme().border)
                 .child(
                     text(move || match (lang.get(), active_pane.get()) {
-                        (Lang::Zh, ActivePane::Hosts) => {
-                            "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · n 新建 · e 编辑 · Tab 切对话"
-                        }
-                        (Lang::En, ActivePane::Hosts) => {
-                            "HOSTS · j/k select · / search · Enter ssh · n new · e edit · Tab chat"
-                        }
+                        (cur_lang, ActivePane::Hosts) => match current_selected_entry() {
+                            Some(e) if e.kind.is_rule() => match cur_lang {
+                                Lang::Zh => {
+                                    "RULE · j/k 选择 · / 搜索 · p Pin 给 AI · n 新建主机 · Tab 切对话"
+                                }
+                                Lang::En => {
+                                    "RULE · j/k select · / search · p pin to AI · n new host · Tab chat"
+                                }
+                            },
+                            Some(e) if e.is_included => match cur_lang {
+                                Lang::Zh => {
+                                    "HOSTS (Include) · j/k 选择 · / 搜索 · Enter 直连 · p Pin · n 新建 · Tab 切对话"
+                                }
+                                Lang::En => {
+                                    "HOSTS (Included) · j/k select · / search · Enter ssh · p pin · n new · Tab chat"
+                                }
+                            },
+                            _ => match cur_lang {
+                                Lang::Zh => {
+                                    "HOSTS · j/k 选择 · / 搜索 · Enter 直连 · e 编辑 · p Pin · n 新建 · Tab 切对话"
+                                }
+                                Lang::En => {
+                                    "HOSTS · j/k select · / search · Enter ssh · e edit · p pin · n new · Tab chat"
+                                }
+                            },
+                        },
                         (Lang::Zh, ActivePane::Search) => "SEARCH · 输入过滤 · Enter/Esc 返回主机列表",
                         (Lang::En, ActivePane::Search) => "SEARCH · filter · Enter/Esc back to HOSTS",
                         (Lang::Zh, ActivePane::Chat) => {

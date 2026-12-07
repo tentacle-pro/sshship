@@ -288,7 +288,7 @@ fn format_endpoint(
 }
 
 /// OpenSSH `Host` pattern matching: positive match required, any negated `!pattern` excludes.
-fn host_matches_patterns(alias: &str, patterns: &[String]) -> bool {
+pub(crate) fn host_matches_patterns(alias: &str, patterns: &[String]) -> bool {
     let mut matched_positive = false;
     for pat in patterns {
         if let Some(neg) = pat.strip_prefix('!') {
@@ -303,7 +303,7 @@ fn host_matches_patterns(alias: &str, patterns: &[String]) -> bool {
 }
 
 /// Glob wildcard matching (`*` matches 0+ chars, `?` matches 1 char).
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);

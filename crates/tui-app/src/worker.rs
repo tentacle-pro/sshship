@@ -8,10 +8,11 @@ use std::thread;
 use ssh_agent_core::{AgentEvent, AgentSession, BootstrapPrefill, ChangeProposal, LlmConfig, OpenAiClient};
 use ssh_config_core::{
     ConfigDocument, DirectiveSpec, HostSummary, KeyGenOutcome, KeyRenameOutcome,
-    audit_startup_permissions, check_config_full, copy_public_key_with_askpass, delete_password,
-    ensure_ed25519_key, expand_tilde, has_password, inspect_effective_config, keychain_account,
-    list_backups, rename_or_copy_managed_key, restore_backup, sanitize_alias_for_key,
-    set_password, sshship_keys_dir, sync_terminfo, write_config_safely,
+    ResolvedConfigView, audit_startup_permissions, check_config_full,
+    copy_public_key_with_askpass, delete_password, ensure_ed25519_key, expand_tilde, has_password,
+    inspect_effective_config, keychain_account, list_backups, rename_or_copy_managed_key,
+    restore_backup, sanitize_alias_for_key, set_password, sshship_keys_dir, sync_terminfo,
+    write_config_safely,
 };
 
 use crate::cli::CliOptions;
@@ -53,7 +54,10 @@ pub enum WorkerCmd {
     SyncTerminfo(String),
     DiscoverModels,
     SelectModel(String),
-    SendMessage(String),
+    SendMessage {
+        text: String,
+        pinned_context: Option<String>,
+    },
     ConfirmProposal,
     RejectProposal,
     ReloadConfig,
@@ -83,6 +87,7 @@ pub enum WorkerEvent {
     },
     ConfigLoaded {
         hosts: Vec<HostSummary>,
+        resolved_view: ResolvedConfigView,
         raw_content: String,
         audit_lines: Vec<String>,
         perm_warning: Option<String>,
@@ -97,6 +102,7 @@ pub enum WorkerEvent {
     ProposalChanged(Option<ChangeProposal>),
     ProposalWritten {
         hosts: Vec<HostSummary>,
+        resolved_view: ResolvedConfigView,
         raw_content: String,
         backup_note: String,
     },
@@ -419,7 +425,10 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     });
                 }
             }
-            WorkerCmd::SendMessage(text) => {
+            WorkerCmd::SendMessage {
+                text,
+                pinned_context,
+            } => {
                 if session.client_mut().config().model.is_empty() {
                     let _ = evt_tx.send(WorkerEvent::Busy(false));
                     let _ = evt_tx.send(WorkerEvent::Error(
@@ -433,7 +442,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 }
                 let _ = evt_tx.send(WorkerEvent::Busy(true));
                 let res = session
-                    .send_user_message(text, |ev| match ev {
+                    .send_user_message_with_pin(text, pinned_context.as_deref(), |ev| match ev {
                         AgentEvent::ToolCall { name, arguments } => {
                             let short_args = if arguments.len() > 72 {
                                 format!("{}...", &arguments[..72])
@@ -479,6 +488,8 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                 Ok(receipt) => {
                     let content = read_config_or_empty(&opts.config_path);
                     let hosts = ConfigDocument::parse(&content).list_hosts();
+                    let resolved_view =
+                        ResolvedConfigView::from_content(&opts.config_path, &content);
                     let mut notes = Vec::new();
                     for ki in &receipt.imported_keys {
                         let pub_note = if ki.copied_pub { " (+ .pub)" } else { "" };
@@ -515,6 +526,7 @@ async fn worker_loop(opts: CliOptions, cmd_rx: Receiver<WorkerCmd>, evt_tx: Send
                     let _ = evt_tx.send(WorkerEvent::ProposalChanged(None));
                     let _ = evt_tx.send(WorkerEvent::ProposalWritten {
                         hosts,
+                        resolved_view,
                         raw_content: content,
                         backup_note,
                     });
@@ -1129,15 +1141,17 @@ fn emit_config_snapshot(
 ) {
     let doc = ConfigDocument::parse(content);
     let hosts = doc.list_hosts();
+    let resolved_view = ResolvedConfigView::from_content(path, content);
     let audit_lines = doc
         .audit_warnings()
         .into_iter()
         .map(|w| format!("⚠ [{}] {}", w.code, w.message))
         .collect();
 
-    let id_files: Vec<String> = hosts
+    let id_files: Vec<String> = resolved_view
+        .entries
         .iter()
-        .flat_map(|h| h.identity_files.iter().cloned())
+        .flat_map(|e| e.identity_files.iter().cloned())
         .collect();
     let perm_issues = audit_startup_permissions(path, app_cfg_dir, &id_files);
     let perm_warning = if perm_issues.is_empty() {
@@ -1186,6 +1200,7 @@ fn emit_config_snapshot(
 
     let _ = evt_tx.send(WorkerEvent::ConfigLoaded {
         hosts,
+        resolved_view,
         raw_content: content.to_string(),
         audit_lines,
         perm_warning,

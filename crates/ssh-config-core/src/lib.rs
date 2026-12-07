@@ -9,6 +9,7 @@ pub mod jump;
 pub mod keychain;
 pub mod safe_io;
 pub mod validator;
+pub mod view;
 
 pub use bootstrap::{
     ASKPASS_ACCOUNT_ENV, AuthStrategy, BootstrapError, KeyGenOutcome, KeyImportReceipt,
@@ -38,6 +39,10 @@ pub use safe_io::{SafeIoError, WriteReceipt, check_permissions, list_backups, re
 pub use validator::{
     EffectiveConfig, FullConfigCheck, ValidationError, check_config_full,
     inspect_effective_config, validate_config_str,
+};
+pub use view::{
+    AffectedHostInfo, ConfigEntry, EntryKind, MatchedBlockOverlay, OverlayDirective,
+    ResolvedConfigView,
 };
 
 #[cfg(test)]
@@ -741,6 +746,145 @@ Host multi-a multi-b
         assert!(!old_pub.exists());
         assert!(keys_dir.join("id_ed25519_new").is_file());
         assert!(keys_dir.join("id_ed25519_new.pub").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolved_view_preserves_include_order_overlay_and_reverse_impact() {
+        let base = std::env::temp_dir().join(format!("sshship-view-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let conf_d = base.join("config.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+
+        let inc_a = conf_d.join("01-work.conf");
+        std::fs::write(
+            &inc_a,
+            "\
+Host prod-api
+  HostName 10.1.0.10
+  User deploy
+  IdentityFile ~/.ssh/id_work
+
+Host github-work
+  HostName github.com
+  User git
+",
+        )
+        .unwrap();
+
+        let inc_b = conf_d.join("02-tunnel.conf");
+        std::fs::write(
+            &inc_b,
+            "\
+Host dev-tunnel
+  HostName 10.1.0.20
+  SessionType none
+  LocalForward 5432 127.0.0.1:5432
+",
+        )
+        .unwrap();
+
+        // Main config interleaves Include, concrete Host, wildcard HostRule, MatchRule, and Host *
+        let main_cfg = base.join("config");
+        std::fs::write(
+            &main_cfg,
+            "\
+Include config.d/*.conf
+
+Host prod-db
+  HostName 10.1.0.30
+
+Host prod-*
+  User ops
+  Port 2222
+  IdentityFile ~/.ssh/id_prod_common
+
+Match host prod-* exec \"true\"
+  ForwardAgent no
+
+Host *
+  ServerAliveInterval 60
+  User fallback
+",
+        )
+        .unwrap();
+
+        let view = ResolvedConfigView::load(&main_cfg);
+        let labels: Vec<&str> = view.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "prod-api",
+                "github-work",
+                "dev-tunnel",
+                "prod-db",
+                "Host prod-*",
+                "Match host prod-* exec \"true\"",
+                "Host *",
+            ]
+        );
+
+        // Verify source metadata & UX tags
+        assert!(view.entries[0].is_included);
+        assert_eq!(view.entries[0].source_label, "config.d/01-work.conf");
+        assert_eq!(view.entries[1].tags, vec!["git"]);
+        assert_eq!(view.entries[2].tags, vec!["tunnel"]);
+        assert!(!view.entries[3].is_included);
+        assert_eq!(view.entries[4].kind, EntryKind::HostRule);
+        assert_eq!(view.entries[5].kind, EntryKind::MatchRule);
+        assert_eq!(view.entries[6].kind, EntryKind::HostRule);
+
+        // Forward overlay for `prod-api`: matches prod-api, Host prod-*, Match prod-*, Host *
+        let overlays = view.matched_blocks_for_host("prod-api");
+        let overlay_labels: Vec<&str> = overlays.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(
+            overlay_labels,
+            vec![
+                "prod-api",
+                "Host prod-*",
+                "Match host prod-* exec \"true\"",
+                "Host *",
+            ]
+        );
+        // `User ops` in `Host prod-*` is shadowed by `User deploy` in `prod-api`,
+        // while `Port 2222` is active and `IdentityFile` is multi-value (not shadowed).
+        let prod_rule_overlay = &overlays[1];
+        assert!(
+            prod_rule_overlay
+                .directives
+                .iter()
+                .any(|d| d.key == "User" && d.shadowed)
+        );
+        assert!(
+            prod_rule_overlay
+                .directives
+                .iter()
+                .any(|d| d.key == "Port" && !d.shadowed)
+        );
+        assert!(
+            prod_rule_overlay
+                .directives
+                .iter()
+                .any(|d| d.key == "IdentityFile" && d.multi_value && !d.shadowed)
+        );
+
+        // Reverse impact for `Host prod-*`: affects `prod-api` (overrides User) and `prod-db` (no overrides)
+        let prod_rule_id = &view.entries[4].id;
+        assert_eq!(view.entries[4].affected_host_count, 2);
+        let affected = view.affected_hosts_for_rule(prod_rule_id);
+        let affected_names: Vec<&str> = affected.iter().map(|a| a.alias.as_str()).collect();
+        assert_eq!(affected_names, vec!["prod-api", "prod-db"]);
+        assert_eq!(affected[0].overridden_keys, vec!["User"]);
+        assert!(affected[1].overridden_keys.is_empty());
+
+        // Pin context formatting
+        let pin_host = view.format_pin_context(&view.entries[0].id).unwrap();
+        assert!(pin_host.contains("[HOST] prod-api"));
+        assert!(pin_host.contains("Host prod-*"));
+        let pin_rule = view.format_pin_context(prod_rule_id).unwrap();
+        assert!(pin_rule.contains("[RULE] Host prod-*"));
+        assert!(pin_rule.contains("Affects 2 host(s): prod-api, prod-db"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
